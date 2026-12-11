@@ -606,13 +606,35 @@ export function sanitizeInstanceName(value: string): string {
   return cleaned || "unknown";
 }
 
+/** Normalise `.` and `..` path segments without importing a node:path dependency. */
+export function normalizePath(path: string): string {
+  const absolute = path.startsWith("/");
+  const parts: string[] = [];
+  for (const segment of path.split("/")) {
+    if (segment === "" || segment === ".") continue;
+    if (segment === "..") {
+      if (parts.length > 0 && parts[parts.length - 1] !== "..") {
+        parts.pop();
+      } else if (!absolute) {
+        parts.push("..");
+      }
+      continue;
+    }
+    parts.push(segment);
+  }
+  const joined = parts.join("/");
+  if (absolute) return `/${joined}`;
+  return joined || ".";
+}
+
 /** The directory name a dispatch's worktree gets under its sandbox root. */
 export function sandboxNameFor(
   sourceWorkdir: string,
   issueId: string,
 ): string {
-  const trimmed = sourceWorkdir.replace(/\/+$/, "");
-  const repo = trimmed.slice(trimmed.lastIndexOf("/") + 1) || "repo";
+  const trimmed = normalizePath(sourceWorkdir).replace(/\/+$/, "");
+  const last = trimmed.slice(trimmed.lastIndexOf("/") + 1);
+  const repo = last && last !== "." && last !== ".." ? last : "repo";
   return `${repo}-${sanitizeInstanceName(issueId || "task")}`;
 }
 
@@ -626,11 +648,12 @@ export function sandboxPathFor(
   sourceWorkdir: string,
   issueId: string,
 ): string {
+  const source = normalizePath(sourceWorkdir).replace(/\/+$/, "");
   const root = sandboxRoot.startsWith("/")
-    ? sandboxRoot
-    : `${sourceWorkdir.replace(/\/+$/, "")}/${sandboxRoot}`;
+    ? normalizePath(sandboxRoot)
+    : normalizePath(`${source}/${sandboxRoot}`);
   return `${root.replace(/\/+$/, "")}/${
-    sandboxNameFor(sourceWorkdir, issueId)
+    sandboxNameFor(source, issueId)
   }`;
 }
 
@@ -1115,8 +1138,8 @@ async function removeSandbox(
 
 /** Absolute form of a path, resolving a relative one against the process cwd. */
 function absolutePath(path: string): string {
-  if (path.startsWith("/")) return path;
-  return `${Deno.cwd().replace(/\/+$/, "")}/${path}`;
+  if (path.startsWith("/")) return normalizePath(path);
+  return normalizePath(`${Deno.cwd().replace(/\/+$/, "")}/${path}`);
 }
 
 /** Directory name from an absolute or relative path. */

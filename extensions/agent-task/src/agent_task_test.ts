@@ -18,6 +18,7 @@ import {
   renderManifestReport,
   renderSweepReport,
   runnerInstruction,
+  normalizePath,
   sandboxNameFor,
   sandboxPathFor,
   sandboxVerdict,
@@ -153,7 +154,31 @@ Deno.test("sandboxPathFor joins an absolute root", () => {
 Deno.test("sandboxPathFor resolves a relative root against the source", () => {
   assertEquals(
     sandboxPathFor("../.worktrees", "/home/user/repo/", "myswamp-xcy"),
-    "/home/user/repo/../.worktrees/repo-myswamp-xcy",
+    "/home/user/.worktrees/repo-myswamp-xcy",
+  );
+});
+
+Deno.test("normalizePath collapses dot segments", () => {
+  assertEquals(normalizePath("/repo/."), "/repo");
+  assertEquals(normalizePath("/repo/./sub/.."), "/repo");
+  assertEquals(normalizePath("."), ".");
+  assertEquals(normalizePath("a/./b"), "a/b");
+  assertEquals(normalizePath("/"), "/");
+});
+
+Deno.test("sandboxNameFor survives a bare dot workdir", () => {
+  assertEquals(sandboxNameFor(".", "myswamp-jrzh"), "repo-myswamp-jrzh");
+  assertEquals(sandboxNameFor("/repo/.", "myswamp-jrzh"), "repo-myswamp-jrzh");
+});
+
+Deno.test("sandboxPathFor never emits /./ or trailing dot segments", () => {
+  assertEquals(
+    sandboxPathFor("/srv/.worktrees", "/home/user/repo/.", "myswamp-xcy"),
+    "/srv/.worktrees/repo-myswamp-xcy",
+  );
+  assertEquals(
+    sandboxPathFor("../.worktrees", "/home/user/repo/.", "myswamp-xcy"),
+    "/home/user/.worktrees/repo-myswamp-xcy",
   );
 });
 
