@@ -10,7 +10,8 @@
  *   - `dispatch` runs one headless agent on one task in a target checkout:
  *     it branches from the base branch, launches the agent inside the target
  *     repo (loading that repo's own `AGENTS.md`), and expects the agent to
- *     commit, push, and open a pull request.
+ *     commit, push, and land the change onto the base branch (a PR only when
+ *     the task prompt explicitly asks for one).
  *   - `sweep` fans out over a manifest's candidates with a single method call,
  *     so one behavior lock covers the whole sweep instead of one lock per
  *     issue.
@@ -32,6 +33,11 @@
  * so the behavior is portable to any Git checkout and any beads repository;
  * `run` is callable on its own by another extension, which does declare this
  * one under `dependencies`.
+ *
+ * `timeoutSeconds` on `run`/`dispatch`/`sweep` bounds the agent process with a
+ * wall-clock ceiling (0, the default, disables it). When the ceiling is hit
+ * the agent process is killed and the result records `timedOut: true` with a
+ * non-zero exit code, so a runaway session cannot hold a dispatch forever.
  *
  * @module
  */
@@ -157,6 +163,8 @@ interface DispatchResult {
   exitCode: number;
   /** True when the agent exited zero. */
   success: boolean;
+  /** True when the agent was killed for exceeding timeoutSeconds. */
+  timedOut: boolean;
   /** Sandbox worktree created for this dispatch, or null when it ran in the mapped checkout. */
   sandbox: string | null;
   /** True when a sandbox was created and removed after a successful run. */
@@ -184,6 +192,9 @@ const DispatchResultSchema = z.object({
   durationMs: z.number().int().describe("Wall-clock duration in milliseconds"),
   exitCode: z.number().int().describe("Agent exit code"),
   success: z.boolean().describe("True when the agent exited zero"),
+  timedOut: z.boolean().default(false).describe(
+    "True when the agent was killed for exceeding timeoutSeconds",
+  ),
   sandbox: z.string().nullable().default(null).describe(
     "Sandbox worktree created for this dispatch, or null when it ran in the mapped checkout",
   ),
@@ -391,6 +402,11 @@ const FilterArgsSchema = z.object({
 });
 
 /** Arguments for the `dispatch` method. */
+const timeoutSecondsField = () =>
+  z.number().int().min(0).default(0).describe(
+    "Wall-clock ceiling for the agent process in seconds; 0 (default) disables it. When the ceiling is exceeded the agent process is killed and the run reports timedOut=true with a non-zero exit code",
+  );
+
 const DispatchArgsSchema = z.object({
   workdir: z.string().min(1).describe("Local checkout the agent runs in"),
   branch: z.string().min(1).describe("Feature branch to create"),
@@ -411,6 +427,7 @@ const DispatchArgsSchema = z.object({
   keepSandbox: z.boolean().default(false).describe(
     "Keep the sandbox worktree even after a successful run (failed runs are always kept)",
   ),
+  timeoutSeconds: timeoutSecondsField(),
   gitCommand: z.string().default("git").describe("Path to the git CLI"),
 });
 
@@ -430,6 +447,7 @@ const RunArgsSchema = z.object({
   actor: z.string().default("").describe(
     "BEADS_ACTOR exported to the agent. Empty means no actor is exported, which is right for callers that do their own bookkeeping; dispatch/sweep derive one per branch.",
   ),
+  timeoutSeconds: timeoutSecondsField(),
 });
 
 /** Outcome of one `run` invocation. */
@@ -446,6 +464,9 @@ const RunResultSchema = z.object({
   durationMs: z.number().int().describe("Wall-clock duration in milliseconds"),
   exitCode: z.number().int().describe("Agent exit code"),
   success: z.boolean().describe("True when the agent exited zero"),
+  timedOut: z.boolean().default(false).describe(
+    "True when the agent was killed for exceeding timeoutSeconds",
+  ),
   stdout: z.string().describe("Agent stdout"),
   stderr: z.string().describe("Agent stderr"),
 });
@@ -464,6 +485,7 @@ const SweepArgsSchema = z.object({
   keepSandbox: z.boolean().default(false).describe(
     "Keep sandbox worktrees even after a successful run (failed runs are always kept)",
   ),
+  timeoutSeconds: timeoutSecondsField(),
   gitCommand: z.string().default("git").describe("Path to the git CLI"),
 });
 
@@ -925,6 +947,8 @@ export interface RunResult {
   success: boolean;
   stdout: string;
   stderr: string;
+  /** True when the process was killed for exceeding opts.timeoutMs. */
+  timedOut?: boolean;
 }
 
 /** Injectable subprocess runner; tests pass a fake to avoid spawning real git/bd/agent binaries. */
@@ -935,6 +959,7 @@ export type CommandRunner = (
     cwd?: string;
     env?: Record<string, string>;
     signal?: AbortSignal;
+    timeoutMs?: number;
   },
 ) => Promise<RunResult>;
 
@@ -948,43 +973,92 @@ async function runCommand(
     env?: Record<string, string>;
     signal?: AbortSignal;
     runner?: CommandRunner;
+    timeoutMs?: number;
   } = {},
 ): Promise<RunResult> {
-  if (opts.runner) {
-    return await opts.runner(binary, args, {
-      cwd: opts.cwd,
-      env: opts.env,
-      signal: opts.signal,
-    });
-  }
-  try {
-    // swamp-quality-ignore deno-command: git, bd, and the agent CLIs are the dispatch contract.
-    const command = new Deno.Command(binary, {
-      args,
-      cwd: opts.cwd,
-      env: opts.env,
-      stdout: "piped",
-      stderr: "piped",
-      signal: opts.signal,
-    });
-    const output = await command.output();
-    return {
-      code: output.code,
-      success: output.success,
-      stdout: decoder.decode(output.stdout),
-      stderr: decoder.decode(output.stderr),
-    };
-  } catch (err) {
-    if (err instanceof Deno.errors.NotFound) {
-      return {
-        code: 127,
-        success: false,
-        stdout: "",
-        stderr: `${binary}: command not found`,
-      };
+  const timeoutMs = opts.timeoutMs ?? 0;
+  const timeoutSignal = timeoutMs > 0
+    ? AbortSignal.timeout(timeoutMs)
+    : undefined;
+  const signal = timeoutSignal
+    ? (opts.signal
+      ? AbortSignal.any([opts.signal, timeoutSignal])
+      : timeoutSignal)
+    : opts.signal;
+
+  const exec = (async (): Promise<RunResult> => {
+    if (opts.runner) {
+      return await opts.runner(binary, args, {
+        cwd: opts.cwd,
+        env: opts.env,
+        signal,
+        timeoutMs: opts.timeoutMs,
+      });
     }
-    throw err;
+    try {
+      // swamp-quality-ignore deno-command: git, bd, and the agent CLIs are the dispatch contract.
+      const command = new Deno.Command(binary, {
+        args,
+        cwd: opts.cwd,
+        env: opts.env,
+        stdout: "piped",
+        stderr: "piped",
+        signal,
+      });
+      const output = await command.output();
+      return {
+        code: output.code,
+        success: output.success,
+        stdout: decoder.decode(output.stdout),
+        stderr: decoder.decode(output.stderr),
+      };
+    } catch (err) {
+      if (err instanceof Deno.errors.NotFound) {
+        return {
+          code: 127,
+          success: false,
+          stdout: "",
+          stderr: `${binary}: command not found`,
+        };
+      }
+      throw err;
+    }
+  })();
+
+  if (!timeoutSignal) return exec;
+
+  const timeoutResult = new Promise<RunResult>((resolve) => {
+    timeoutSignal.addEventListener(
+      "abort",
+      () =>
+        resolve({
+          code: 124,
+          success: false,
+          stdout: "",
+          stderr: `${binary}: timed out after ${Math.round(timeoutMs / 1000)}s`,
+          timedOut: true,
+        }),
+      { once: true },
+    );
+  });
+  // If the timeout wins the race, a late rejection from exec must not surface
+  // as an unhandled rejection.
+  exec.catch(() => {});
+  const result = await Promise.race([exec, timeoutResult]);
+  if (timeoutSignal.aborted && !result.timedOut) {
+    return {
+      ...result,
+      code: result.code === 0 ? 124 : result.code,
+      success: false,
+      timedOut: true,
+      stderr: result.stderr
+        ? `${result.stderr}\n${binary}: timed out after ${
+          Math.round(timeoutMs / 1000)
+        }s`
+        : `${binary}: timed out after ${Math.round(timeoutMs / 1000)}s`,
+    };
   }
+  return result;
 }
 
 /** Run a bd command and return its stdout, throwing a diagnostic on failure. */
@@ -1292,6 +1366,7 @@ interface DispatchDeps {
   traceHeaders?: Readonly<Record<string, string>>;
   logger: Logger;
   commandRunner?: CommandRunner;
+  timeoutSeconds?: number;
 }
 
 /** Reset the checkout onto a fresh branch, preflighting every destructive step. */
@@ -1408,6 +1483,7 @@ async function dispatchOne(
   let stderr = "";
   let exitCode = 1;
   let success = false;
+  let timedOut = false;
   let sandbox: string | null = null;
   let created = false;
   let sandboxRemoved = false;
@@ -1452,11 +1528,13 @@ async function dispatchOne(
       agent: candidate.agent,
       model: candidate.model,
       actor,
+      timeoutSeconds: deps.timeoutSeconds ?? 0,
     }, deps);
     stdout = result.stdout;
     stderr = result.stderr;
     exitCode = result.exitCode;
     success = result.success;
+    timedOut = result.timedOut;
     if (!success) {
       deps.logger.error("Agent {agent} exited {code} on {branch}", {
         agent: candidate.agent,
@@ -1536,6 +1614,7 @@ async function dispatchOne(
     durationMs: Date.parse(finishedAt) - Date.parse(startedAt),
     exitCode,
     success,
+    timedOut,
     sandbox,
     sandboxRemoved,
     stdout,
@@ -1637,6 +1716,7 @@ async function runAgentProcess(
     env: Object.keys(env).length > 0 ? env : undefined,
     signal: deps.signal,
     runner: deps.commandRunner,
+    timeoutMs: args.timeoutSeconds > 0 ? args.timeoutSeconds * 1000 : undefined,
   });
   if (!result.success) {
     deps.logger.error("{binary} exited {code}", {
@@ -1658,6 +1738,7 @@ async function runAgentProcess(
     durationMs: Date.parse(finishedAt) - Date.parse(startedAt),
     exitCode: result.code,
     success: result.success,
+    timedOut: result.timedOut ?? false,
     stdout: result.stdout,
     stderr: result.stderr,
   };
@@ -1840,6 +1921,7 @@ async function dispatch(
     traceHeaders: ctx.traceHeaders,
     logger: ctx.logger,
     commandRunner: ctx.commandRunner,
+    timeoutSeconds: parsed.timeoutSeconds,
   };
   const result = await dispatchOne(candidate, deps, {
     sandboxRoot: parsed.sandboxRoot,
@@ -1884,6 +1966,7 @@ async function sweep(
     traceHeaders: ctx.traceHeaders,
     logger: ctx.logger,
     commandRunner: ctx.commandRunner,
+    timeoutSeconds: parsed.timeoutSeconds,
   };
 
   // Iterations are serialized on purpose: setupBranch force-resets the
@@ -2101,7 +2184,7 @@ async function pruneSandboxes(
 /** Swamp behavior definition for agent task dispatch. */
 export const model = {
   type: "@maphew/agent-task",
-  version: "2026.11.08.1",
+  version: "2026.12.11.1",
   globalArguments: z.object({}),
   upgrades: [
     {
@@ -2144,6 +2227,12 @@ export const model = {
       toVersion: "2026.11.08.1",
       description:
         "Expire raw agent run logs after one day and schedule daily garbage collection",
+      upgradeAttributes: (old: Record<string, unknown>) => old,
+    },
+    {
+      toVersion: "2026.12.11.1",
+      description:
+        "Add an optional `timeoutSeconds` input to run/dispatch/sweep: a wall-clock ceiling (seconds, 0 = disabled, the default) enforced by the runner, which kills the agent process when it is exceeded and reports timedOut=true with a non-zero exit code. Run results and dispatch results record `timedOut`",
       upgradeAttributes: (old: Record<string, unknown>) => old,
     },
   ],

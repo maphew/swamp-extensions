@@ -1038,3 +1038,82 @@ Deno.test("pruneSandboxes removes clean merged sandboxes and keeps dirty ones", 
     await Deno.remove(root, { recursive: true });
   }
 });
+
+Deno.test("timeoutSeconds defaults to 0 (disabled) on run, dispatch and sweep", () => {
+  assertEquals(
+    model.methods.run.arguments.parse({ prompt: "x", workdir: "/repo" })
+      .timeoutSeconds,
+    0,
+  );
+  assertEquals(
+    model.methods.dispatch.arguments.parse({
+      workdir: "/repo",
+      branch: "bd/x",
+      task: "go",
+    }).timeoutSeconds,
+    0,
+  );
+  assertEquals(model.methods.sweep.arguments.parse({}).timeoutSeconds, 0);
+});
+
+Deno.test("run kills a hung agent at the wall-clock ceiling", async () => {
+  let sawTimeoutMs: number | undefined;
+  const hangingRunner: CommandRunner = (_binary, _args, opts) => {
+    sawTimeoutMs = opts.timeoutMs;
+    return new Promise(() => {});
+  };
+  const { ctx, written } = fakeCtx(hangingRunner);
+  // deno-lint-ignore no-explicit-any
+  await (model.methods.run as any).execute(
+    { prompt: "loop forever", workdir: "/repo", timeoutSeconds: 1 },
+    ctx,
+  );
+  assertEquals(sawTimeoutMs, 1000);
+  const data = written[0].data as { timedOut: boolean; success: boolean; exitCode: number };
+  assertEquals(data.timedOut, true);
+  assertEquals(data.success, false);
+  assertEquals(data.exitCode, 124);
+});
+
+Deno.test("dispatch records timedOut when the agent hits the ceiling", async () => {
+  const runner: CommandRunner = (binary, args, opts) => {
+    const cmd = `${binary} ${args.join(" ")}`;
+    const gitHappyMap: Array<[RegExp, { stdout?: string; code?: number }]> = [
+      [/^git rev-parse --is-inside-work-tree/, { stdout: "true\n" }],
+      [/^git remote get-url origin/, { stdout: "https://example.com/repo.git\n" }],
+      [/^git status --porcelain/, { stdout: "" }],
+      [/^git show-ref --verify --quiet/, { code: 1 }],
+      [/^git ls-remote --exit-code/, { code: 2 }],
+      [/^git fetch/, {}],
+      [/^git checkout(?! -b)/, {}],
+      [/^git reset --hard/, {}],
+      [/^git checkout -b/, {}],
+      [/^git merge-base --is-ancestor/, {}],
+    ];
+    for (const [pattern, result] of gitHappyMap) {
+      if (pattern.test(cmd)) {
+        const code = result.code ?? 0;
+        return Promise.resolve({
+          code,
+          success: code === 0,
+          stdout: result.stdout ?? "",
+          stderr: "",
+        });
+      }
+    }
+    void opts;
+    return new Promise(() => {});
+  };
+  const { ctx, written } = fakeCtx(runner);
+  const err = await assertRejects(() =>
+    // deno-lint-ignore no-explicit-any
+    (model.methods.dispatch as any).execute(
+      dispatchArgs({ timeoutSeconds: 1 }),
+      ctx,
+    )
+  ) as Error;
+  assertStringIncludes(err.message, "timed out");
+  const data = written[0].data as { timedOut: boolean; success: boolean };
+  assertEquals(data.timedOut, true);
+  assertEquals(data.success, false);
+});
