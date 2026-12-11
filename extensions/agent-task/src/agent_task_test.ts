@@ -15,10 +15,10 @@ import {
   matchWorkdir,
   model,
   normalizeBdIssue,
+  normalizePath,
   renderManifestReport,
   renderSweepReport,
   runnerInstruction,
-  normalizePath,
   sandboxNameFor,
   sandboxPathFor,
   sandboxVerdict,
@@ -821,7 +821,7 @@ Deno.test("filterQueue keeps actionable issues and reports dropped ones", async 
     { id: "bd-taken", issue_type: "task", title: "Branch exists" },
     { id: "other-1", issue_type: "task", title: "No mapping" },
   ];
-  const { runner } = fakeRunner([
+  const { runner, calls } = fakeRunner([
     ["bd ready", { stdout: JSON.stringify(ready) }],
     ["git show-ref --verify --quiet refs/heads/bd/bd-aaa", { code: 1 }],
     ["git ls-remote --exit-code --heads origin bd/bd-aaa", { code: 2 }],
@@ -845,6 +845,12 @@ Deno.test("filterQueue keeps actionable issues and reports dropped ones", async 
   );
   assertEquals(manifest.unmapped, ["other-1"]);
   assert(files.some((f) => f.spec === "report"));
+  const bdCall = calls.find((c) => c.startsWith("bd ready"));
+  assert(bdCall, "bd ready was invoked");
+  assert(
+    bdCall.includes("--exclude-type spike,epic,convoy"),
+    `bd ready excludes container types server-side, got: ${bdCall}`,
+  );
 });
 
 Deno.test("sweep reports per-candidate success and failure", async () => {

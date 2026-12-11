@@ -490,7 +490,12 @@ const DEFAULT_SKIP_LABELS = [
  */
 const DEFAULT_SKIP_TYPES = ["spike", "epic", "convoy"];
 
-/** Cap on the `bd ready` probe so a truncated queue is visible, not silent. */
+/**
+ * Cap on the `bd ready` probe so a truncated queue is visible, not silent.
+ *
+ * The limit counts rows AFTER bd applies `--exclude-type`, so a queue full of
+ * containers can no longer hide dispatchable work behind the ceiling.
+ */
 const BD_READY_LIMIT = 500;
 
 /** A normalized bd issue, accepting both snake_case and camelCase bd output. */
@@ -652,9 +657,7 @@ export function sandboxPathFor(
   const root = sandboxRoot.startsWith("/")
     ? normalizePath(sandboxRoot)
     : normalizePath(`${source}/${sandboxRoot}`);
-  return `${root.replace(/\/+$/, "")}/${
-    sandboxNameFor(source, issueId)
-  }`;
+  return `${root.replace(/\/+$/, "")}/${sandboxNameFor(source, issueId)}`;
 }
 
 /**
@@ -1703,7 +1706,20 @@ async function filterQueue(
   });
   const { stdout } = await runBd(
     parsed.bdCommand,
-    ["ready", "--json", "--limit", String(BD_READY_LIMIT)],
+    [
+      "ready",
+      "--json",
+      "--limit",
+      String(BD_READY_LIMIT),
+      // Push the container cut into bd so BD_READY_LIMIT counts only
+      // dispatchable rows. The label cut stays client-side on purpose:
+      // skipReason matches labels by substring (needs-human matches
+      // needs-human-review) while `bd ready --exclude-label` is exact, so
+      // moving it would silently change which issues are dropped.
+      // skipReason remains as the backstop for types bd did not exclude.
+      "--exclude-type",
+      DEFAULT_SKIP_TYPES.join(","),
+    ],
     parsed.bdDir,
     ctx.signal,
     ctx.commandRunner,
