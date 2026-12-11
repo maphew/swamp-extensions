@@ -245,10 +245,10 @@ Deno.test("shellWords keeps quoted segments joined and strips quotes", () => {
 
 Deno.test("extractScriptPaths finds scripts and skips data paths", () => {
   const command =
-    "'/var/home/matt/dev/myswamp'/.kilo/agents/ready-queue.sh '{}' '0' > /tmp/bd-ready-manifest.json";
+    "'/home/user/repo'/.kilo/agents/ready-queue.sh '{}' '0' > /tmp/bd-ready-manifest.json";
   assertEquals(
     extractScriptPaths(command),
-    ["/var/home/matt/dev/myswamp/.kilo/agents/ready-queue.sh"],
+    ["/home/user/repo/.kilo/agents/ready-queue.sh"],
   );
   assertEquals(extractScriptPaths("python3 -c 'print(1)'"), []);
   assertEquals(extractScriptPaths("echo $HOME/scripts/run.sh"), []);

@@ -894,12 +894,23 @@ export function renderSweepReport(summary: SweepSummary): string {
 // ---------- subprocess helpers ---------------------------------------------
 
 /** Result of a subprocess invocation. */
-interface RunResult {
+export interface RunResult {
   code: number;
   success: boolean;
   stdout: string;
   stderr: string;
 }
+
+/** Injectable subprocess runner; tests pass a fake to avoid spawning real git/bd/agent binaries. */
+export type CommandRunner = (
+  binary: string,
+  args: string[],
+  opts: {
+    cwd?: string;
+    env?: Record<string, string>;
+    signal?: AbortSignal;
+  },
+) => Promise<RunResult>;
 
 const decoder = new TextDecoder();
 
@@ -910,8 +921,16 @@ async function runCommand(
     cwd?: string;
     env?: Record<string, string>;
     signal?: AbortSignal;
+    runner?: CommandRunner;
   } = {},
 ): Promise<RunResult> {
+  if (opts.runner) {
+    return await opts.runner(binary, args, {
+      cwd: opts.cwd,
+      env: opts.env,
+      signal: opts.signal,
+    });
+  }
   try {
     // swamp-quality-ignore deno-command: git, bd, and the agent CLIs are the dispatch contract.
     const command = new Deno.Command(binary, {
@@ -948,8 +967,9 @@ async function runBd(
   args: string[],
   cwd: string,
   signal?: AbortSignal,
+  runner?: CommandRunner,
 ): Promise<RunResult> {
-  const result = await runCommand(bdCommand, args, { cwd, signal });
+  const result = await runCommand(bdCommand, args, { cwd, signal, runner });
   if (!result.success) {
     const detail = (result.stderr.trim() || result.stdout.trim()).slice(
       0,
@@ -966,6 +986,7 @@ interface GitContext {
   gitCommand: string;
   workdir: string;
   signal?: AbortSignal;
+  runner?: CommandRunner;
 }
 
 async function git(
@@ -975,7 +996,17 @@ async function git(
   return await runCommand(ctx.gitCommand, args, {
     cwd: ctx.workdir,
     signal: ctx.signal,
+    runner: ctx.runner,
   });
+}
+
+function gitCtx(
+  gitCommand: string,
+  workdir: string,
+  signal?: AbortSignal,
+  runner?: CommandRunner,
+): GitContext {
+  return { gitCommand, workdir, signal, runner };
 }
 
 async function gitStrict(ctx: GitContext, args: string[]): Promise<RunResult> {
@@ -1002,8 +1033,9 @@ async function branchConflict(
   workdir: string,
   branch: string,
   signal?: AbortSignal,
+  runner?: CommandRunner,
 ): Promise<string | null> {
-  const ctx: GitContext = { gitCommand, workdir, signal };
+  const ctx: GitContext = gitCtx(gitCommand, workdir, signal, runner);
   const local = await git(ctx, [
     "show-ref",
     "--verify",
@@ -1032,11 +1064,12 @@ async function createSandbox(
   path: string,
   deps: DispatchDeps,
 ): Promise<void> {
-  const source: GitContext = {
-    gitCommand: deps.gitCommand,
-    workdir: candidate.workdir,
-    signal: deps.signal,
-  };
+  const source: GitContext = gitCtx(
+    deps.gitCommand,
+    candidate.workdir,
+    deps.signal,
+    deps.commandRunner,
+  );
   const inside = await git(source, ["rev-parse", "--is-inside-work-tree"]);
   if (!inside.success || inside.stdout.trim() !== "true") {
     throw new Error(`Not a git checkout: ${candidate.workdir}`);
@@ -1046,6 +1079,7 @@ async function createSandbox(
     candidate.workdir,
     candidate.branch,
     deps.signal,
+    deps.commandRunner,
   );
   if (conflict) throw new Error(conflict);
   try {
@@ -1074,11 +1108,7 @@ async function removeSandbox(
   deps: DispatchDeps,
 ): Promise<void> {
   await gitStrict(
-    {
-      gitCommand: deps.gitCommand,
-      workdir: sourceWorkdir,
-      signal: deps.signal,
-    },
+    gitCtx(deps.gitCommand, sourceWorkdir, deps.signal, deps.commandRunner),
     ["worktree", "remove", path],
   );
 }
@@ -1102,9 +1132,10 @@ async function detectBase(
   workdir: string,
   explicit: string,
   signal?: AbortSignal,
+  runner?: CommandRunner,
 ): Promise<string> {
   if (explicit) return explicit;
-  const ctx: GitContext = { gitCommand, workdir, signal };
+  const ctx: GitContext = gitCtx(gitCommand, workdir, signal, runner);
   const remoteHead = await git(ctx, [
     "symbolic-ref",
     "--short",
@@ -1123,12 +1154,13 @@ async function ghPrState(
   workdir: string,
   branch: string,
   signal?: AbortSignal,
+  runner?: CommandRunner,
 ): Promise<string | null> {
   if (!branch || branch === "HEAD") return null;
   const result = await runCommand(
     ghCommand,
     ["pr", "view", branch, "--json", "state", "--jq", ".state"],
-    { cwd: workdir, signal },
+    { cwd: workdir, signal, runner },
   );
   if (!result.success) return null;
   const state = result.stdout.trim().toUpperCase();
@@ -1143,13 +1175,15 @@ async function inspectSandbox(
     gitCommand: string;
     ghCommand: string;
     signal?: AbortSignal;
+    runner?: CommandRunner;
   },
 ): Promise<SandboxInfo | null> {
-  const ctx: GitContext = {
-    gitCommand: opts.gitCommand,
-    workdir: path,
-    signal: opts.signal,
-  };
+  const ctx: GitContext = gitCtx(
+    opts.gitCommand,
+    path,
+    opts.signal,
+    opts.runner,
+  );
   const inside = await git(ctx, ["rev-parse", "--is-inside-work-tree"]);
   if (!inside.success || inside.stdout.trim() !== "true") return null;
 
@@ -1166,6 +1200,7 @@ async function inspectSandbox(
     path,
     opts.base,
     opts.signal,
+    opts.runner,
   );
   const status = await git(ctx, ["status", "--porcelain"]);
   const dirty = status.success && status.stdout.trim() !== "";
@@ -1185,6 +1220,7 @@ async function inspectSandbox(
     path,
     branch,
     opts.signal,
+    opts.runner,
   );
   const verdict = sandboxVerdict({ dirty, merged, prState });
   return {
@@ -1229,6 +1265,7 @@ interface DispatchDeps {
   signal?: AbortSignal;
   traceHeaders?: Readonly<Record<string, string>>;
   logger: Logger;
+  commandRunner?: CommandRunner;
 }
 
 /** Reset the checkout onto a fresh branch, preflighting every destructive step. */
@@ -1236,11 +1273,12 @@ async function setupBranch(
   candidate: Candidate,
   deps: DispatchDeps,
 ): Promise<void> {
-  const ctx: GitContext = {
-    gitCommand: deps.gitCommand,
-    workdir: candidate.workdir,
-    signal: deps.signal,
-  };
+  const ctx: GitContext = gitCtx(
+    deps.gitCommand,
+    candidate.workdir,
+    deps.signal,
+    deps.commandRunner,
+  );
 
   const inside = await git(ctx, ["rev-parse", "--is-inside-work-tree"]);
   if (!inside.success || inside.stdout.trim() !== "true") {
@@ -1309,16 +1347,22 @@ interface SandboxOptions {
  */
 export async function branchLanded(
   opts: { workdir: string; branch: string; base: string },
-  ctx: { gitCommand: string; signal?: AbortSignal },
+  ctx: { gitCommand: string; signal?: AbortSignal; runner?: CommandRunner },
 ): Promise<boolean> {
-  const gitCtx: GitContext = {
+  const gitCtxLocal: GitContext = {
     gitCommand: ctx.gitCommand,
     workdir: opts.workdir,
     signal: ctx.signal,
+    runner: ctx.runner,
   };
-  const fetched = await git(gitCtx, ["fetch", "--quiet", "origin", opts.base]);
+  const fetched = await git(gitCtxLocal, [
+    "fetch",
+    "--quiet",
+    "origin",
+    opts.base,
+  ]);
   if (fetched.code !== 0) return false;
-  const contained = await git(gitCtx, [
+  const contained = await git(gitCtxLocal, [
     "merge-base",
     "--is-ancestor",
     opts.branch,
@@ -1401,7 +1445,11 @@ async function dispatchOne(
           branch: candidate.branch,
           base: candidate.base,
         },
-        { gitCommand: deps.gitCommand, signal: deps.signal },
+        {
+          gitCommand: deps.gitCommand,
+          signal: deps.signal,
+          runner: deps.commandRunner,
+        },
       );
       if (!landed) {
         success = false;
@@ -1489,6 +1537,7 @@ async function run(
     signal: AbortSignal;
     traceHeaders?: Readonly<Record<string, string>>;
     logger: Logger;
+    commandRunner?: CommandRunner;
   },
 ): Promise<{ dataHandles: Array<{ name: string }> }> {
   const parsed = RunArgsSchema.parse(args);
@@ -1496,6 +1545,7 @@ async function run(
     signal: ctx.signal,
     traceHeaders: ctx.traceHeaders,
     logger: ctx.logger,
+    commandRunner: ctx.commandRunner,
   });
   const instance = `run-${sanitizeInstanceName(parsed.actor || parsed.agent)}`;
   const handle = await ctx.writeResource("run", instance, { ...result });
@@ -1531,6 +1581,7 @@ async function runAgentProcess(
     signal?: AbortSignal;
     traceHeaders?: Readonly<Record<string, string>>;
     logger: Logger;
+    commandRunner?: CommandRunner;
   },
 ): Promise<z.infer<typeof RunResultSchema>> {
   const startedAt = new Date().toISOString();
@@ -1559,6 +1610,7 @@ async function runAgentProcess(
     cwd: args.workdir,
     env: Object.keys(env).length > 0 ? env : undefined,
     signal: deps.signal,
+    runner: deps.commandRunner,
   });
   if (!result.success) {
     deps.logger.error("{binary} exited {code}", {
@@ -1619,6 +1671,7 @@ async function filterQueue(
     ) => { writeText: (text: string) => Promise<{ name: string }> };
     signal: AbortSignal;
     logger: Logger;
+    commandRunner?: CommandRunner;
   },
 ): Promise<{ dataHandles: Array<{ name: string }> }> {
   const parsed = FilterArgsSchema.parse(args);
@@ -1630,6 +1683,7 @@ async function filterQueue(
     ["ready", "--json", "--limit", String(BD_READY_LIMIT)],
     parsed.bdDir,
     ctx.signal,
+    ctx.commandRunner,
   );
 
   let raw: unknown;
@@ -1665,6 +1719,7 @@ async function filterQueue(
       workdir,
       branch,
       ctx.signal,
+      ctx.commandRunner,
     );
     if (conflict) {
       dropped.push({ id: issue.id, reason: conflict });
@@ -1735,6 +1790,7 @@ async function dispatch(
     signal: AbortSignal;
     traceHeaders?: Readonly<Record<string, string>>;
     logger: Logger;
+    commandRunner?: CommandRunner;
   },
 ): Promise<{ dataHandles: Array<{ name: string }> }> {
   const parsed = DispatchArgsSchema.parse(args);
@@ -1744,6 +1800,7 @@ async function dispatch(
     signal: ctx.signal,
     traceHeaders: ctx.traceHeaders,
     logger: ctx.logger,
+    commandRunner: ctx.commandRunner,
   };
   const result = await dispatchOne(candidate, deps, {
     sandboxRoot: parsed.sandboxRoot,
@@ -1778,6 +1835,7 @@ async function sweep(
     signal: AbortSignal;
     traceHeaders?: Readonly<Record<string, string>>;
     logger: Logger;
+    commandRunner?: CommandRunner;
   },
 ): Promise<{ dataHandles: Array<{ name: string }> }> {
   const parsed = SweepArgsSchema.parse(args);
@@ -1786,6 +1844,7 @@ async function sweep(
     signal: ctx.signal,
     traceHeaders: ctx.traceHeaders,
     logger: ctx.logger,
+    commandRunner: ctx.commandRunner,
   };
 
   // Iterations are serialized on purpose: setupBranch force-resets the
@@ -1859,6 +1918,7 @@ async function sandboxes(
     ) => Promise<{ name: string }>;
     signal: AbortSignal;
     logger: Logger;
+    commandRunner?: CommandRunner;
   },
 ): Promise<{ dataHandles: Array<{ name: string }> }> {
   const parsed = SandboxesArgsSchema.parse(args);
@@ -1870,6 +1930,7 @@ async function sandboxes(
       gitCommand: parsed.gitCommand,
       ghCommand: parsed.ghCommand,
       signal: ctx.signal,
+      runner: ctx.commandRunner,
     });
     if (info) found.push(info);
   }
@@ -1902,6 +1963,7 @@ async function pruneSandboxes(
     ) => Promise<{ name: string }>;
     signal: AbortSignal;
     logger: Logger;
+    commandRunner?: CommandRunner;
   },
 ): Promise<{ dataHandles: Array<{ name: string }> }> {
   const parsed = PruneSandboxesArgsSchema.parse(args);
@@ -1909,6 +1971,7 @@ async function pruneSandboxes(
     gitCommand: parsed.gitCommand,
     signal: ctx.signal,
     logger: ctx.logger,
+    commandRunner: ctx.commandRunner,
   };
   const dirs = await listSandboxDirs(parsed.sandboxRoot);
   const infos: SandboxInfo[] = [];
@@ -1918,6 +1981,7 @@ async function pruneSandboxes(
       gitCommand: parsed.gitCommand,
       ghCommand: parsed.ghCommand,
       signal: ctx.signal,
+      runner: ctx.commandRunner,
     });
     if (info) infos.push(info);
   }
@@ -1960,7 +2024,12 @@ async function pruneSandboxes(
   if (!parsed.dryRun) {
     for (const source of sources) {
       const result = await git(
-        { gitCommand: parsed.gitCommand, workdir: source, signal: ctx.signal },
+        gitCtx(
+          parsed.gitCommand,
+          source,
+          ctx.signal,
+          ctx.commandRunner,
+        ),
         ["worktree", "prune"],
       );
       if (result.success) pruned = true;

@@ -1,5 +1,7 @@
 import {
+  assert,
   assertEquals,
+  assertRejects,
   assertStringIncludes,
   assertThrows,
 } from "jsr:@std/assert@1.0.19";
@@ -134,8 +136,8 @@ Deno.test("sanitizeInstanceName keeps safe characters and strips edges", () => {
 
 Deno.test("sandboxNameFor is repo plus flattened issue id", () => {
   assertEquals(
-    sandboxNameFor("/home/mhw/dev/myswamp", "myswamp-xcy"),
-    "myswamp-myswamp-xcy",
+    sandboxNameFor("/home/user/repo", "myswamp-xcy"),
+    "repo-myswamp-xcy",
   );
   assertEquals(sandboxNameFor("/repo/", "a/b"), "repo-a-b");
   assertEquals(sandboxNameFor("/repo", ""), "repo-task");
@@ -143,15 +145,15 @@ Deno.test("sandboxNameFor is repo plus flattened issue id", () => {
 
 Deno.test("sandboxPathFor joins an absolute root", () => {
   assertEquals(
-    sandboxPathFor("/srv/.worktrees", "/home/mhw/dev/myswamp", "myswamp-xcy"),
-    "/srv/.worktrees/myswamp-myswamp-xcy",
+    sandboxPathFor("/srv/.worktrees", "/home/user/repo", "myswamp-xcy"),
+    "/srv/.worktrees/repo-myswamp-xcy",
   );
 });
 
 Deno.test("sandboxPathFor resolves a relative root against the source", () => {
   assertEquals(
-    sandboxPathFor("../.worktrees", "/home/mhw/dev/myswamp/", "myswamp-xcy"),
-    "/home/mhw/dev/myswamp/../.worktrees/myswamp-myswamp-xcy",
+    sandboxPathFor("../.worktrees", "/home/user/repo/", "myswamp-xcy"),
+    "/home/user/repo/../.worktrees/repo-myswamp-xcy",
   );
 });
 
@@ -547,6 +549,459 @@ Deno.test("branchLanded requires the branch to be contained in origin/<base>", a
       await branchLanded({ workdir: repo, branch: "bd/x", base: "main" }, ctx),
       true,
       "a branch pushed onto the base has landed",
+    );
+  } finally {
+    await Deno.remove(root, { recursive: true });
+  }
+});
+
+// ---------- method-level tests with an injected command runner -------------
+
+import type { CommandRunner } from "./agent_task.ts";
+
+type FakeResult = { code?: number; stdout?: string; stderr?: string };
+
+function fakeRunner(
+  handlers: Array<
+    [string | RegExp, FakeResult | ((cmd: string) => FakeResult)]
+  >,
+) {
+  const calls: string[] = [];
+  const runner: CommandRunner = (binary, args) => {
+    const cmd = `${binary} ${args.join(" ")}`;
+    calls.push(cmd);
+    for (const [pattern, result] of handlers) {
+      const hit = typeof pattern === "string"
+        ? cmd.startsWith(pattern)
+        : pattern.test(cmd);
+      if (!hit) continue;
+      const r = typeof result === "function" ? result(cmd) : result;
+      const code = r.code ?? 0;
+      return Promise.resolve({
+        code,
+        success: code === 0,
+        stdout: r.stdout ?? "",
+        stderr: r.stderr ?? "",
+      });
+    }
+    return Promise.reject(new Error(`unexpected command: ${cmd}`));
+  };
+  return { runner, calls };
+}
+
+function fakeCtx(runner: CommandRunner, extra: Record<string, unknown> = {}) {
+  const written: Array<
+    { spec: string; instance: string; data: Record<string, unknown> }
+  > = [];
+  const files: Array<{ spec: string; instance: string; text: string }> = [];
+  const ctx = {
+    writeResource: (
+      spec: string,
+      instance: string,
+      data: Record<string, unknown>,
+    ) => {
+      written.push({ spec, instance, data });
+      return Promise.resolve({ name: `${spec}-${instance}` });
+    },
+    createFileWriter: (spec: string, instance: string) => ({
+      writeText: (text: string) => {
+        files.push({ spec, instance, text });
+        return Promise.resolve({ name: `file-${instance}` });
+      },
+    }),
+    signal: new AbortController().signal,
+    logger: {
+      info: () => {},
+      warn: () => {},
+      error: () => {},
+    },
+    commandRunner: runner,
+    ...extra,
+  };
+  return { ctx, written, files };
+}
+
+const gitHappy: Array<[string | RegExp, FakeResult]> = [
+  ["git rev-parse --is-inside-work-tree", { stdout: "true\n" }],
+  ["git remote get-url origin", { stdout: "https://example.com/repo.git\n" }],
+  ["git status --porcelain", { stdout: "" }],
+  ["git show-ref --verify --quiet", { code: 1 }],
+  ["git ls-remote --exit-code", { code: 2 }],
+  ["git fetch origin", {}],
+  ["git fetch --quiet origin", {}],
+  [/^git checkout (?!-b)/, {}],
+  ["git reset --hard", {}],
+  ["git checkout -b", {}],
+  ["git merge-base --is-ancestor", {}],
+];
+
+function dispatchArgs(overrides: Record<string, unknown> = {}) {
+  return {
+    workdir: "/home/user/repo",
+    branch: "bd/x-1",
+    task: "do the thing",
+    agent: "kilo" as const,
+    mainBranch: "main",
+    ...overrides,
+  };
+}
+
+Deno.test("dispatch refuses a dirty checkout without touching branches", async () => {
+  const { runner, calls } = fakeRunner([
+    ["git rev-parse --is-inside-work-tree", { stdout: "true\n" }],
+    ["git remote get-url origin", { stdout: "https://example.com/repo.git\n" }],
+    ["git status --porcelain", { stdout: " M src/file.ts\n" }],
+  ]);
+  const { ctx, written } = fakeCtx(runner);
+  const err = (await assertRejects(() =>
+    // deno-lint-ignore no-explicit-any
+    (model.methods.dispatch as any).execute(dispatchArgs(), ctx)
+  )) as Error;
+  assertStringIncludes(err.message, "uncommitted changes");
+  assertEquals(written[0].data.success, false);
+  assert(!calls.some((c) => c.startsWith("kilo ")), "agent must not run");
+  assert(
+    !calls.some((c) => c.startsWith("git checkout")),
+    "no checkout on refusal",
+  );
+});
+
+Deno.test("dispatch refuses when the branch already exists locally", async () => {
+  const { runner, calls } = fakeRunner([
+    ["git rev-parse --is-inside-work-tree", { stdout: "true\n" }],
+    ["git remote get-url origin", { stdout: "https://example.com/repo.git\n" }],
+    ["git status --porcelain", { stdout: "" }],
+    ["git show-ref --verify --quiet", { code: 0 }],
+  ]);
+  const { ctx, written } = fakeCtx(runner);
+  const err = (await assertRejects(() =>
+    // deno-lint-ignore no-explicit-any
+    (model.methods.dispatch as any).execute(dispatchArgs(), ctx)
+  )) as Error;
+  assertStringIncludes(err.message, "already exists");
+  assertEquals(written[0].data.success, false);
+  assert(!calls.some((c) => c.startsWith("kilo ")), "agent must not run");
+});
+
+Deno.test("dispatch refuses when the branch already exists on origin", async () => {
+  const { runner, calls } = fakeRunner([
+    ["git rev-parse --is-inside-work-tree", { stdout: "true\n" }],
+    ["git remote get-url origin", { stdout: "https://example.com/repo.git\n" }],
+    ["git status --porcelain", { stdout: "" }],
+    ["git show-ref --verify --quiet", { code: 1 }],
+    ["git ls-remote --exit-code", {
+      code: 0,
+      stdout: "abc123\trefs/heads/bd/x-1\n",
+    }],
+  ]);
+  const { ctx, written } = fakeCtx(runner);
+  const err = (await assertRejects(() =>
+    // deno-lint-ignore no-explicit-any
+    (model.methods.dispatch as any).execute(dispatchArgs(), ctx)
+  )) as Error;
+  assertStringIncludes(err.message, "already exists on origin");
+  assertEquals(written[0].data.success, false);
+  assert(!calls.some((c) => c.startsWith("kilo ")), "agent must not run");
+});
+
+Deno.test("dispatch refuses an existing sandbox path", async () => {
+  const root = await Deno.makeTempDir();
+  try {
+    const source = `${root}/src-repo`;
+    const sandboxRoot = `${root}/sandboxes`;
+    await Deno.mkdir(source);
+    await Deno.mkdir(sandboxRoot);
+    // sandboxNameFor("/…/src-repo", "myswamp-x1") === "src-repo-myswamp-x1"
+    await Deno.mkdir(`${sandboxRoot}/src-repo-myswamp-x1`);
+    const { runner, calls } = fakeRunner([
+      ["git rev-parse --is-inside-work-tree", { stdout: "true\n" }],
+      ["git show-ref --verify --quiet", { code: 1 }],
+      ["git ls-remote --exit-code", { code: 2 }],
+    ]);
+    const { ctx, written } = fakeCtx(runner);
+    const err = (await assertRejects(() =>
+      // deno-lint-ignore no-explicit-any
+      (model.methods.dispatch as any).execute(
+        dispatchArgs({ workdir: source, issueId: "myswamp-x1", sandboxRoot }),
+        ctx,
+      )
+    )) as Error;
+    assertStringIncludes(err.message, "Sandbox path already exists");
+    assertEquals(written[0].data.success, false);
+    assert(
+      !calls.some((c) => c.startsWith("git worktree add")),
+      "no worktree is created when the sandbox path exists",
+    );
+  } finally {
+    await Deno.remove(root, { recursive: true });
+  }
+});
+
+Deno.test("dispatch happy path runs the agent and verifies the branch landed", async () => {
+  const { runner, calls } = fakeRunner([
+    ...gitHappy,
+    ["kilo ", { stdout: "agent did the work\n" }],
+  ]);
+  const { ctx, written } = fakeCtx(runner);
+  // deno-lint-ignore no-explicit-any
+  const out = await (model.methods.dispatch as any).execute(
+    dispatchArgs({ issueId: "x-1" }),
+    ctx,
+  );
+  const record = written[0].data as Record<string, unknown>;
+  assertEquals(record.success, true);
+  assertEquals(record.stdout, "agent did the work\n");
+  assertEquals(out.dataHandles.length, 1);
+  assert(
+    calls.some((c) => c === "git checkout -b bd/x-1"),
+    "creates the branch",
+  );
+  assert(
+    calls.some((c) => c.startsWith("kilo ")),
+    "runs the agent",
+  );
+});
+
+Deno.test("dispatch fails when the agent exits 0 but nothing landed", async () => {
+  const { runner } = fakeRunner([
+    ...gitHappy.filter(([p]) => p !== "git merge-base --is-ancestor"),
+    ["git merge-base --is-ancestor", { code: 1 }],
+    ["kilo ", { stdout: "nothing done\n" }],
+  ]);
+  const { ctx, written } = fakeCtx(runner);
+  await assertRejects(() =>
+    // deno-lint-ignore no-explicit-any
+    (model.methods.dispatch as any).execute(
+      dispatchArgs({ issueId: "x-1" }),
+      ctx,
+    )
+  );
+  const record = written[0].data as Record<string, unknown>;
+  assertEquals(record.success, false);
+  assertStringIncludes(
+    String(record.stderr),
+    "not contained in origin/main",
+  );
+});
+
+Deno.test("filterQueue keeps actionable issues and reports dropped ones", async () => {
+  const ready = [
+    { id: "bd-aaa", issue_type: "task", title: "Keep me" },
+    {
+      id: "bd-blocked",
+      issue_type: "task",
+      title: "Blocked",
+      labels: ["blocked"],
+    },
+    { id: "bd-taken", issue_type: "task", title: "Branch exists" },
+    { id: "other-1", issue_type: "task", title: "No mapping" },
+  ];
+  const { runner } = fakeRunner([
+    ["bd ready", { stdout: JSON.stringify(ready) }],
+    ["git show-ref --verify --quiet refs/heads/bd/bd-aaa", { code: 1 }],
+    ["git ls-remote --exit-code --heads origin bd/bd-aaa", { code: 2 }],
+    ["git show-ref --verify --quiet refs/heads/bd/bd-taken", { code: 0 }],
+  ]);
+  const { ctx, written, files } = fakeCtx(runner);
+  // deno-lint-ignore no-explicit-any
+  await (model.methods.filterQueue as any).execute(
+    { workdirMap: { bd: "/home/user/repo" } },
+    ctx,
+  );
+  const manifest = written.find((w) => w.spec === "manifest")?.data as {
+    candidates: Array<{ id: string }>;
+    dropped: Array<{ id: string; reason: string }>;
+    unmapped: string[];
+  };
+  assertEquals(manifest.candidates.map((c) => c.id), ["bd-aaa"]);
+  assertEquals(
+    manifest.dropped.map((d) => d.id).sort(),
+    ["bd-blocked", "bd-taken"],
+  );
+  assertEquals(manifest.unmapped, ["other-1"]);
+  assert(files.some((f) => f.spec === "report"));
+});
+
+Deno.test("sweep reports per-candidate success and failure", async () => {
+  const candidates = [
+    {
+      id: "bd-one",
+      title: "one",
+      priority: 2,
+      issueType: "task",
+      workdir: "/home/user/repo",
+      branch: "bd/bd-one",
+      base: "main",
+      agent: "kilo",
+      model: "",
+      task: "task-one",
+    },
+    {
+      id: "bd-two",
+      title: "two",
+      priority: 2,
+      issueType: "task",
+      workdir: "/home/user/repo",
+      branch: "bd/bd-two",
+      base: "main",
+      agent: "kilo",
+      model: "",
+      task: "task-two",
+    },
+  ];
+  const { runner } = fakeRunner([
+    ...gitHappy,
+    [/task-one/, { stdout: "one ok\n" }],
+    [/task-two/, { code: 3, stderr: "boom\n" }],
+  ]);
+  const { ctx, written } = fakeCtx(runner);
+  // deno-lint-ignore no-explicit-any
+  await (model.methods.sweep as any).execute({ candidates }, ctx);
+  const summary = written.find((w) => w.spec === "sweep")?.data as {
+    candidateCount: number;
+    succeeded: number;
+    failed: number;
+    results: Array<{ id: string; success: boolean }>;
+  };
+  assertEquals(summary.candidateCount, 2);
+  assertEquals(summary.succeeded, 1);
+  assertEquals(summary.failed, 1);
+  assertEquals(
+    summary.results.map((r) => [r.id, r.success]),
+    [["bd-one", true], ["bd-two", false]],
+  );
+});
+
+function sandboxGitRoutes(
+  opts: { dirty?: boolean },
+): Array<[string | RegExp, FakeResult]> {
+  return [
+    ["git rev-parse --is-inside-work-tree", { stdout: "true\n" }],
+    ["git rev-parse --abbrev-ref HEAD", { stdout: "bd/s-1\n" }],
+    ["git rev-parse --path-format=absolute --git-common-dir", {
+      stdout: "/src/repo/.git\n",
+    }],
+    ["git status --porcelain", { stdout: opts.dirty ? " M f.ts\n" : "" }],
+    ["git rev-list --count", { stdout: "0\n" }],
+    ["git merge-base --is-ancestor", { code: 0 }],
+    ["gh pr view", { stdout: "MERGED\n" }],
+  ];
+}
+
+Deno.test("sandboxes lists worktrees with verdicts without changing anything", async () => {
+  const root = await Deno.makeTempDir();
+  try {
+    await Deno.mkdir(`${root}/repo-s-1`);
+    const { runner, calls } = fakeRunner(sandboxGitRoutes({}));
+    const { ctx, written } = fakeCtx(runner);
+    // deno-lint-ignore no-explicit-any
+    await (model.methods.sandboxes as any).execute(
+      { sandboxRoot: root, base: "main" },
+      ctx,
+    );
+    const listing = written.find((w) => w.spec === "sandboxes")?.data as {
+      sandboxes: Array<{ path: string; removable: boolean; branch: string }>;
+    };
+    assertEquals(listing.sandboxes.length, 1);
+    assertEquals(listing.sandboxes[0].removable, true);
+    assert(!calls.some((c) => c.includes("worktree remove")));
+  } finally {
+    await Deno.remove(root, { recursive: true });
+  }
+});
+
+Deno.test("pruneSandboxes dry-run reports but removes nothing", async () => {
+  const root = await Deno.makeTempDir();
+  try {
+    await Deno.mkdir(`${root}/repo-s-1`);
+    const { runner, calls } = fakeRunner(sandboxGitRoutes({}));
+    const { ctx, written } = fakeCtx(runner);
+    // deno-lint-ignore no-explicit-any
+    await (model.methods.pruneSandboxes as any).execute(
+      { sandboxRoot: root, base: "main" },
+      ctx,
+    );
+    const outcome = written.find((w) => w.spec === "prune")?.data as {
+      dryRun: boolean;
+      removed: string[];
+      kept: Array<{ path: string; reason: string }>;
+    };
+    assertEquals(outcome.dryRun, true);
+    assertEquals(outcome.removed, [`${root}/repo-s-1`]);
+    assertEquals(outcome.kept.length, 0);
+    assert(!calls.some((c) => c.includes("worktree remove")));
+  } finally {
+    await Deno.remove(root, { recursive: true });
+  }
+});
+
+Deno.test("pruneSandboxes removes clean merged sandboxes and keeps dirty ones", async () => {
+  const root = await Deno.makeTempDir();
+  try {
+    await Deno.mkdir(`${root}/repo-clean`);
+    await Deno.mkdir(`${root}/repo-dirty`);
+    const calls: string[] = [];
+    const runner: CommandRunner = (binary, args, opts) => {
+      const cmd = `${binary} ${args.join(" ")}`;
+      calls.push(`${opts?.cwd ?? ""} :: ${cmd}`);
+      const dirty = opts?.cwd?.includes("repo-dirty") ?? false;
+      const table: Array<[string | RegExp, FakeResult]> = [
+        ["git rev-parse --is-inside-work-tree", { stdout: "true\n" }],
+        ["git rev-parse --abbrev-ref HEAD", { stdout: "bd/s-1\n" }],
+        ["git rev-parse --path-format=absolute --git-common-dir", {
+          stdout: "/src/repo/.git\n",
+        }],
+        ["git status --porcelain", { stdout: dirty ? " M f.ts\n" : "" }],
+        ["git rev-list --count", { stdout: "0\n" }],
+        ["git merge-base --is-ancestor", { code: 0 }],
+        ["gh pr view", { stdout: "MERGED\n" }],
+        ["git worktree remove", {}],
+        ["git worktree prune", {}],
+      ];
+      for (const [pattern, result] of table) {
+        const hit = typeof pattern === "string"
+          ? cmd.startsWith(pattern)
+          : pattern.test(cmd);
+        if (hit) {
+          const r = result;
+          const code = r.code ?? 0;
+          return Promise.resolve({
+            code,
+            success: code === 0,
+            stdout: r.stdout ?? "",
+            stderr: r.stderr ?? "",
+          });
+        }
+      }
+      return Promise.reject(new Error(`unexpected command: ${cmd}`));
+    };
+    const { ctx, written } = fakeCtx(runner);
+    // deno-lint-ignore no-explicit-any
+    await (model.methods.pruneSandboxes as any).execute(
+      { sandboxRoot: root, base: "main", dryRun: false },
+      ctx,
+    );
+    const outcome = written.find((w) => w.spec === "prune")?.data as {
+      dryRun: boolean;
+      removed: string[];
+      kept: Array<{ path: string; reason: string }>;
+    };
+    assertEquals(outcome.dryRun, false);
+    assertEquals(outcome.removed, [`${root}/repo-clean`]);
+    assertEquals(outcome.kept, [
+      { path: `${root}/repo-dirty`, reason: "uncommitted changes" },
+    ]);
+    assert(
+      calls.some((c) =>
+        c.includes("worktree remove") && c.includes("repo-clean")
+      ),
+      "removes the clean sandbox",
+    );
+    assert(
+      !calls.some((c) =>
+        c.includes("worktree remove") && c.includes("repo-dirty")
+      ),
+      "keeps the dirty sandbox",
     );
   } finally {
     await Deno.remove(root, { recursive: true });

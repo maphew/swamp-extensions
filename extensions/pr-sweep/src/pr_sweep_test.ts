@@ -237,7 +237,7 @@ Deno.test("parseRemoteRepo reads ssh:// URLs", () => {
 
 Deno.test("parseRemoteRepo returns null for local paths", () => {
   assertEquals(parseRemoteRepo("../kilo-cloud"), null);
-  assertEquals(parseRemoteRepo("/home/mhwilkie/dev/kilo-cloud"), null);
+  assertEquals(parseRemoteRepo("/work/repo"), null);
   assertEquals(parseRemoteRepo("file:///srv/git/one-level"), null);
 });
 
