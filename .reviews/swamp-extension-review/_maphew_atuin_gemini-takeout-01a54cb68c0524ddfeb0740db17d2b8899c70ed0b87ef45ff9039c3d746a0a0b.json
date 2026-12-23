@@ -1,0 +1,82 @@
+{
+  "extension": "@maphew/atuin/gemini-takeout",
+  "version": "2026.12.22.1",
+  "reviewedAt": "2026-12-23T00:40:00Z",
+  "dimensions": [
+    {
+      "id": "credentials-secrets",
+      "verdict": "pass",
+      "note": "No credentials, API keys, or secrets are accepted, stored, or logged. Delegates to local Takeout files and the local atuin daemon."
+    },
+    {
+      "id": "logging-quality",
+      "verdict": "pass",
+      "note": "Every method logs info on entry and completion using structured placeholders without string interpolation."
+    },
+    {
+      "id": "error-handling",
+      "verdict": "pass",
+      "note": "Subprocess spawn failures, timeouts, invalid JSON, non-zero exits, and ok=false payloads throw descriptive errors before writeResource is called."
+    },
+    {
+      "id": "testing-completeness",
+      "verdict": "pass",
+      "note": "6 Deno unit and integration tests cover args, Python launcher probing, schema parsing, error paths, pre-flight checks, and real script execution; 23 Python unit tests pass on 3.11 and 3.12."
+    },
+    {
+      "id": "idempotency-resilience",
+      "verdict": "pass",
+      "note": "SQLite processed_archives, pushed_entries, pushed_sources, and thread_heads plus Atuin native ID dedup guarantee idempotent re-runs; partial failures stay unmarked for retry."
+    },
+    {
+      "id": "api-contracts",
+      "verdict": "na",
+      "note": "Makes no direct HTTP calls; invokes the bundled Python CLI with --json and atuin daemon status."
+    },
+    {
+      "id": "resource-management",
+      "verdict": "pass",
+      "note": "Clears timeout timer in finally inside defaultCommandRunner; Python uses context managers for StateStore and ZipFile; integration test deletes temp dir in finally."
+    },
+    {
+      "id": "published-surface-hygiene",
+      "verdict": "pass",
+      "note": "No personal paths, emails, IPs, private archive names, or secrets in manifest, README, scripts, or test fixtures."
+    },
+    {
+      "id": "schema-strictness",
+      "verdict": "pass",
+      "note": "All Zod v4 schemas are strict z.object definitions without .passthrough() and map 1:1 with Python JSON output."
+    },
+    {
+      "id": "lifetime-gc",
+      "verdict": "pass",
+      "note": "run uses lifetime 30d with garbageCollection 20; state uses lifetime 7d with garbageCollection 10."
+    },
+    {
+      "id": "crud-completeness",
+      "verdict": "na",
+      "note": "Batch ingestor and read-only status wrapper, not a CRUD resource lifecycle model."
+    },
+    {
+      "id": "preflight-checks",
+      "verdict": "pass",
+      "note": "python-runtime (dependency) runs before ingest and markSeen; atuin-daemon (live, dependency) runs before ingest."
+    },
+    {
+      "id": "instance-names",
+      "verdict": "pass",
+      "note": "Uses unique, Windows-safe, spec-isolated instance names: state-current for state; run-dry-run, run-ingest, and run-mark-seen for run."
+    },
+    {
+      "id": "data-access",
+      "verdict": "na",
+      "note": "Methods do not read back Swamp resources; deduplication state lives in SQLite state.db."
+    },
+    {
+      "id": "version-upgrades",
+      "verdict": "na",
+      "note": "Initial version (2026.12.22.1)."
+    }
+  ]
+}

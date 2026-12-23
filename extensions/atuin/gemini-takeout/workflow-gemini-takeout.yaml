@@ -1,0 +1,27 @@
+id: ee6b99ec-9033-4cba-9c12-940acaf34a1d
+name: "@maphew/atuin/gemini-takeout"
+description: >-
+  Ingest Google Takeout My Activity (Gemini Apps & AI Mode) archives into Atuin
+  threads and capture a read-only status snapshot. Requires a model instance
+  named `gemini-takeout` created from @maphew/atuin/gemini-takeout.
+version: 1
+jobs:
+  - name: ingest
+    description: Push new Takeout entries into Atuin threads, then refresh status
+    steps:
+      - name: ingest
+        description: Ingest new Gemini Apps and AI Mode turns into Atuin threads
+        task:
+          type: model_method
+          modelIdOrName: gemini-takeout
+          methodName: ingest
+      - name: status
+        description: Capture read-only watch directory and state.db counters
+        task:
+          type: model_method
+          modelIdOrName: gemini-takeout
+          methodName: status
+        dependsOn:
+          - step: ingest
+            condition:
+              type: succeeded

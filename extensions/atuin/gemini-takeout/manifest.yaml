@@ -1,0 +1,30 @@
+manifestVersion: 1
+name: "@maphew/atuin/gemini-takeout"
+version: "2026.12.22.1"
+description: >-
+  Ingest Google Takeout My Activity (Gemini Apps & AI Mode) archives into Atuin
+  threads via the bundled stdlib Python ingestor (import_gemini_threads.py).
+repository: "https://github.com/maphew/swamp-extensions.git"
+license: MIT
+paths:
+  base: manifest
+models:
+  - src/gemini_takeout.ts
+workflows:
+  - workflow-gemini-takeout.yaml
+vaults: []
+datastores: []
+reports: []
+additionalFiles:
+  - README.md
+  - LICENSE
+binaries:
+  - import_gemini_threads.py
+labels:
+  - atuin
+  - threads
+  - gemini
+  - google-takeout
+  - history
+  - ai-tools
+dependencies: []

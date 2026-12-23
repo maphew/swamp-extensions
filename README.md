@@ -25,6 +25,7 @@ swamp extension push extensions/<package>/manifest.yaml
 | `handoff`      | `@maphew/handoff`           | Exact-state handoffs: Git + Bead snapshot, narrative, resume brief |
 | `housekeeping` | `@maphew/housekeeping`      | Generic housekeeping sweep: git, worktrees, temp/processes/disk, tracker hygiene |
 | `retro`        | `@maphew/retro`             | Mine Claude Code, Codex, and Amp sessions into an evidence-backed findings register |
+| `atuin/gemini-takeout` | `@maphew/atuin/gemini-takeout` | Ingest Google Takeout (Gemini Apps & AI Mode) into Atuin threads |
 
 ## Layout
 
@@ -54,7 +55,11 @@ swamp model create @maphew/bd my-tracker
 
 ## Contributing
 
-1. Edit the package under `extensions/<package>/`.
+1. Edit the package under `extensions/<package>/`. For packages that bundle an
+   authoritative standalone script from a sibling repo (such as
+   `mhwcode/tools/atuin/gemini-takeout/import_gemini_threads.py`), edit the
+   source there first and run `deno task sync:binaries` (verify with
+   `deno task check:binaries -- --strict`).
 2. Bump `version` in its `manifest.yaml` (per-version release notes go to
    `swamp extension push --release-notes`).
 3. Verify: `deno check extensions/<package>/src/*.ts` and
