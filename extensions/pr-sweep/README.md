@@ -10,7 +10,7 @@ the repository pairs (upstream + fork) that a sweep-all workflow iterates.
 
 ## Requirements
 
-- `git` and the [`gh`](https://cli.github.com/) CLI on `PATH`, authenticated for
+- `git` (>= 2.29, required for `--no-write-fetch-head`) and the [`gh`](https://cli.github.com/) CLI on `PATH`, authenticated for
   the upstream repo and the fork.
 - A local checkout of the upstream repo with an `origin` pointing at the fork
   and a remote (usually `upstream`) pointing at the upstream repo.

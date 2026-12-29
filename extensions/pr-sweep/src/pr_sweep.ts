@@ -1013,6 +1013,45 @@ async function rebaseOnto(
 }
 
 /**
+ * Flatten an arbitrary ref segment so git ref names stay valid and never
+ * collide across file-vs-directory hierarchies (for example `feat` vs
+ * `feat/sub`), traversal segments (`..`), or trailing `.lock` suffixes.
+ */
+export function sanitizeRefSegment(raw: string): string {
+  let cleaned = raw
+    .replace(/[^A-Za-z0-9._-]/g, "-")
+    .replace(/\.{2,}/g, "-")
+    .replace(/^[.-]+|[.-]+$/g, "");
+  while (cleaned.toLowerCase().endsWith(".lock")) {
+    cleaned = cleaned.slice(0, -5).replace(/^[.-]+|[.-]+$/g, "");
+  }
+  return cleaned || "ref";
+}
+
+/** Per-run, per-fetch ref name for resolving a base branch without FETCH_HEAD. */
+export function sweepBaseRef(
+  runId: string,
+  callSeq: number,
+  branch: string,
+): string {
+  return `refs/swamp-sweep/base/${sanitizeRefSegment(runId)}/${callSeq}-${
+    sanitizeRefSegment(branch)
+  }`;
+}
+
+/** Per-run, per-fork, per-PR ref name for fetching a PR head without collisions. */
+export function sweepForkRef(
+  runId: string,
+  forkRepo: string,
+  prNumber: number,
+  branch: string,
+): string {
+  return `refs/swamp-sweep/pr/${sanitizeRefSegment(runId)}/${
+    sanitizeRefSegment(forkRepo)
+  }/${prNumber}/${sanitizeRefSegment(branch)}`;
+}
+
+/**
  * End-of-run branch-sync pass. The agent brings each PR up to date once, early
  * in a sweep that can run for an hour; on a busy upstream the base branch moves
  * again before the sweep ends, leaving branches behind and GitHub showing
@@ -1020,8 +1059,11 @@ async function rebaseOnto(
  * date, following `updateStrategy` (merge by default, or rebase).
  *
  * Updates happen in a throwaway worktree so the operator's checkout is never
- * touched. Pre-push hooks are skipped (CI is the gate; husky segfaults in
- * constrained environments). Merged PRs and primary branches are skipped.
+ * touched. Fetches use `--no-write-fetch-head` and unique per-run/per-PR refs
+ * so concurrent sweeps sharing a checkout never clobber `FETCH_HEAD` or each
+ * other's tmp refs. Pre-push hooks are skipped (CI is the gate; husky
+ * segfaults in constrained environments). Merged PRs and primary branches are
+ * skipped.
  *
  * One pass still leaves early PRs stale on a busy upstream: follow it with
  * verifySyncedPrs for a per-PR fresh check and a bounded top-up.
@@ -1051,146 +1093,200 @@ export async function resyncBehindPrs(
     return results;
   }
 
-  const baseShaByBranch = new Map<string, string | null>();
-  const baseShaFor = async (branch: string): Promise<string | null> => {
-    if (baseShaByBranch.has(branch)) return baseShaByBranch.get(branch) ?? null;
+  const runId = crypto.randomUUID();
+  let baseFetchSeq = 0;
+  const createdBaseRefs: string[] = [];
+  const baseShaByBranch = new Map<
+    string,
+    { sha: string | null; error?: string }
+  >();
+  const baseShaFor = async (
+    branch: string,
+  ): Promise<{ sha: string | null; error?: string }> => {
+    const cached = baseShaByBranch.get(branch);
+    if (cached) return cached;
+    const baseRef = sweepBaseRef(runId, ++baseFetchSeq, branch);
+    createdBaseRefs.push(baseRef);
     const fetchRes = await runGit(
       repo.workdir,
-      ["fetch", "--no-tags", baseRemote, branch],
+      [
+        "fetch",
+        "--no-tags",
+        "--no-write-fetch-head",
+        baseRemote,
+        `+refs/heads/${branch}:${baseRef}`,
+      ],
       ctx.signal,
     );
-    let sha: string | null = null;
+    let resolved: { sha: string | null; error?: string };
     if (fetchRes.ok) {
       const head = await runGit(
         repo.workdir,
-        ["rev-parse", "FETCH_HEAD"],
+        ["rev-parse", "--verify", `${baseRef}^{commit}`],
         ctx.signal,
       );
-      sha = head.ok ? head.stdout : null;
+      resolved = head.ok && head.stdout
+        ? { sha: head.stdout }
+        : { sha: null, error: head.stderr || head.stdout || undefined };
+    } else {
+      resolved = {
+        sha: null,
+        error: fetchRes.stderr || fetchRes.stdout || undefined,
+      };
     }
-    baseShaByBranch.set(branch, sha);
-    return sha;
+    baseShaByBranch.set(branch, resolved);
+    return resolved;
   };
 
-  for (const pr of prs) {
-    if (stateByNumber.get(pr.number)?.merged) {
-      results.set(pr.number, { status: "skipped", detail: "already merged" });
-      continue;
-    }
-    const branch = pr.headRefName;
-    const baseBranch = pr.baseRefName || repo.mainBranch;
-    if (!branch) {
-      results.set(pr.number, {
-        status: "skipped",
-        detail: "unknown head branch",
-      });
-      continue;
-    }
-    if (
-      branch === repo.mainBranch || branch === "main" || branch === "master"
-    ) {
-      results.set(pr.number, { status: "skipped", detail: "primary branch" });
-      continue;
-    }
-
-    const baseSha = await baseShaFor(baseBranch);
-    if (!baseSha) {
-      results.set(pr.number, {
-        status: "error",
-        detail: `could not resolve ${baseRemote}/${baseBranch}`,
-      });
-      continue;
-    }
-
-    const tmpRef = `refs/swamp-sweep/${branch}`;
-    const fetchFork = await runGit(
-      repo.workdir,
-      ["fetch", "--no-tags", forkRemote, `+refs/heads/${branch}:${tmpRef}`],
-      ctx.signal,
-    );
-    if (!fetchFork.ok) {
-      results.set(pr.number, {
-        status: "error",
-        detail: `fork fetch failed: ${fetchFork.stderr}`,
-      });
-      continue;
-    }
-    const forkSha = (
-      await runGit(repo.workdir, ["rev-parse", tmpRef], ctx.signal)
-    ).stdout;
-
-    const ancestor = await runGit(
-      repo.workdir,
-      ["merge-base", "--is-ancestor", baseSha, forkSha],
-      ctx.signal,
-    );
-    if (ancestor.code === 0) {
-      results.set(pr.number, { status: "up-to-date" });
-      await runGit(repo.workdir, ["update-ref", "-d", tmpRef], ctx.signal);
-      continue;
-    }
-    if (ancestor.code !== 1) {
-      results.set(pr.number, {
-        status: "error",
-        detail: ancestor.stderr || `merge-base exited ${ancestor.code}`,
-      });
-      await runGit(repo.workdir, ["update-ref", "-d", tmpRef], ctx.signal);
-      continue;
-    }
-
-    const tmpRoot = await Deno.makeTempDir({ prefix: "swamp-pr-sweep-" });
-    const tmpWorktree = `${tmpRoot}/wt`;
-    try {
-      const added = await runGit(
-        repo.workdir,
-        ["worktree", "add", "--detach", "--force", tmpWorktree, forkSha],
-        ctx.signal,
-      );
-      if (!added.ok) {
+  try {
+    for (const pr of prs) {
+      if (stateByNumber.get(pr.number)?.merged) {
+        results.set(pr.number, { status: "skipped", detail: "already merged" });
+        continue;
+      }
+      const branch = pr.headRefName;
+      const baseBranch = pr.baseRefName || repo.mainBranch;
+      if (!branch) {
         results.set(pr.number, {
-          status: "error",
-          detail: `worktree add failed: ${added.stderr}`,
+          status: "skipped",
+          detail: "unknown head branch",
         });
         continue;
       }
-      results.set(
-        pr.number,
-        repo.updateStrategy === "merge"
-          ? await mergeBaseIn(
-            tmpWorktree,
-            baseRemote,
-            baseBranch,
-            baseSha,
-            branch,
-            forkRemote,
-            ctx,
-          )
-          : await rebaseOnto(
-            tmpWorktree,
-            baseSha,
-            branch,
-            forkSha,
-            forkRemote,
-            ctx,
-          ),
-      );
-    } finally {
+      if (
+        branch === repo.mainBranch || branch === "main" || branch === "master"
+      ) {
+        results.set(pr.number, { status: "skipped", detail: "primary branch" });
+        continue;
+      }
+
+      const base = await baseShaFor(baseBranch);
+      if (!base.sha) {
+        results.set(pr.number, {
+          status: "error",
+          detail: base.error
+            ? `could not resolve ${baseRemote}/${baseBranch}: ${base.error}`
+            : `could not resolve ${baseRemote}/${baseBranch}`,
+        });
+        continue;
+      }
+      const baseSha = base.sha;
+
+      const tmpRef = sweepForkRef(runId, repo.forkRepo, pr.number, branch);
       try {
-        await runGit(
+        const fetchFork = await runGit(
           repo.workdir,
-          ["worktree", "remove", "--force", tmpWorktree],
+          [
+            "fetch",
+            "--no-tags",
+            "--no-write-fetch-head",
+            forkRemote,
+            `+refs/heads/${branch}:${tmpRef}`,
+          ],
           ctx.signal,
         );
-      } catch {
-        // best effort
+        if (!fetchFork.ok) {
+          results.set(pr.number, {
+            status: "error",
+            detail: `fork fetch failed: ${fetchFork.stderr}`,
+          });
+          continue;
+        }
+        const forkHead = await runGit(
+          repo.workdir,
+          ["rev-parse", "--verify", `${tmpRef}^{commit}`],
+          ctx.signal,
+        );
+        if (!forkHead.ok || !forkHead.stdout) {
+          results.set(pr.number, {
+            status: "error",
+            detail:
+              `could not resolve ${forkRemote}/${branch}: ${forkHead.stderr}`,
+          });
+          continue;
+        }
+        const forkSha = forkHead.stdout;
+
+        const ancestor = await runGit(
+          repo.workdir,
+          ["merge-base", "--is-ancestor", baseSha, forkSha],
+          ctx.signal,
+        );
+        if (ancestor.code === 0) {
+          results.set(pr.number, { status: "up-to-date" });
+          continue;
+        }
+        if (ancestor.code !== 1) {
+          results.set(pr.number, {
+            status: "error",
+            detail: ancestor.stderr || `merge-base exited ${ancestor.code}`,
+          });
+          continue;
+        }
+
+        const tmpRoot = await Deno.makeTempDir({ prefix: "swamp-pr-sweep-" });
+        const tmpWorktree = `${tmpRoot}/wt`;
+        try {
+          const added = await runGit(
+            repo.workdir,
+            ["worktree", "add", "--detach", "--force", tmpWorktree, forkSha],
+            ctx.signal,
+          );
+          if (!added.ok) {
+            results.set(pr.number, {
+              status: "error",
+              detail: `worktree add failed: ${added.stderr}`,
+            });
+            continue;
+          }
+          results.set(
+            pr.number,
+            repo.updateStrategy === "merge"
+              ? await mergeBaseIn(
+                tmpWorktree,
+                baseRemote,
+                baseBranch,
+                baseSha,
+                branch,
+                forkRemote,
+                ctx,
+              )
+              : await rebaseOnto(
+                tmpWorktree,
+                baseSha,
+                branch,
+                forkSha,
+                forkRemote,
+                ctx,
+              ),
+          );
+        } finally {
+          try {
+            await runGit(
+              repo.workdir,
+              ["worktree", "remove", "--force", tmpWorktree],
+            );
+          } catch {
+            // best effort
+          }
+          try {
+            await Deno.remove(tmpRoot, { recursive: true });
+          } catch {
+            // best effort
+          }
+        }
+      } finally {
+        try {
+          await runGit(repo.workdir, ["update-ref", "-d", tmpRef]);
+        } catch {
+          // best effort
+        }
       }
+    }
+  } finally {
+    for (const ref of createdBaseRefs) {
       try {
-        await Deno.remove(tmpRoot, { recursive: true });
-      } catch {
-        // best effort
-      }
-      try {
-        await runGit(repo.workdir, ["update-ref", "-d", tmpRef], ctx.signal);
+        await runGit(repo.workdir, ["update-ref", "-d", ref]);
       } catch {
         // best effort
       }

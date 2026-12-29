@@ -404,6 +404,10 @@ import {
   normalizeRun,
   planReviewBatches,
   prInstanceName,
+  resyncBehindPrs,
+  sanitizeRefSegment,
+  sweepBaseRef,
+  sweepForkRef,
   tallyPrs,
   withQueueRepoPair,
 } from "./pr_sweep.ts";
@@ -885,4 +889,229 @@ Deno.test("preflightTools probes git and gh, and the agent only when asked", asy
   assertEquals(seen.flat(), ["git", "gh", "codex"]);
   assertEquals(tools, ["git", "gh", "codex"]);
   assertEquals(logged, 2);
+});
+
+Deno.test("sanitizeRefSegment, sweepBaseRef, and sweepForkRef avoid collisions and invalid git refs", () => {
+  assertEquals(sanitizeRefSegment("feat/sub"), "feat-sub");
+  assertEquals(sanitizeRefSegment("a..b.lock"), "a-b");
+  assertEquals(sanitizeRefSegment("...--..."), "ref");
+  assertEquals(sanitizeRefSegment("owner/repo.git"), "owner-repo.git");
+
+  const base1 = sweepBaseRef("run-1", 1, "main");
+  const base2 = sweepBaseRef("run-2", 1, "main");
+  const base3 = sweepBaseRef("run-1", 2, "main");
+  assertEquals(base1 !== base2, true);
+  assertEquals(base1 !== base3, true);
+  assertEquals(base1.startsWith("refs/swamp-sweep/base/"), true);
+
+  // Same branch name across different forks, PR numbers, or runs must differ.
+  const forkA = sweepForkRef("run-1", "alice/repo", 10, "fix");
+  const forkB = sweepForkRef("run-1", "bob/repo", 10, "fix");
+  const forkPr = sweepForkRef("run-1", "alice/repo", 11, "fix");
+  const forkRun = sweepForkRef("run-2", "alice/repo", 10, "fix");
+  assertEquals(new Set([forkA, forkB, forkPr, forkRun]).size, 4);
+
+  // Slash vs flat branch name cannot create git file-vs-directory ref conflict.
+  const flat = sweepForkRef("run-1", "alice/repo", 10, "feat");
+  const nested = sweepForkRef("run-1", "alice/repo", 10, "feat/sub");
+  assertEquals(flat !== nested, true);
+  assertEquals(nested.endsWith("/feat-sub"), true);
+});
+
+Deno.test("resyncBehindPrs isolates FETCH_HEAD and tmpRef under concurrent sweeps (merge and rebase)", async () => {
+  const git = async (cwd: string, args: string[]) => {
+    const out = await new Deno.Command("git", {
+      args,
+      cwd,
+      stdout: "piped",
+      stderr: "piped",
+    }).output();
+    const stdout = new TextDecoder().decode(out.stdout).trim();
+    const stderr = new TextDecoder().decode(out.stderr).trim();
+    if (out.code !== 0) {
+      throw new Error(
+        `git ${args.join(" ")} failed (${cwd}): ${stderr || stdout}`,
+      );
+    }
+    return stdout;
+  };
+
+  const prevGitSshCommand = Deno.env.get("GIT_SSH_COMMAND");
+  const sshShimDir = await Deno.makeTempDir({ prefix: "pr-sweep-ssh-shim-" });
+  const sshShim = `${sshShimDir}/git-local-ssh.sh`;
+  await Deno.writeTextFile(
+    sshShim,
+    `#!/usr/bin/env bash
+set -euo pipefail
+exec bash -c "\${@: -1}"
+`,
+  );
+  await Deno.chmod(sshShim, 0o755);
+  Deno.env.set("GIT_SSH_COMMAND", sshShim);
+
+  try {
+    for (const strategy of ["merge", "rebase"] as const) {
+      const root = await Deno.makeTempDir({
+        prefix: `pr-sweep-race-${strategy}-`,
+      });
+      try {
+        const upstreamBare = `${root}/org/repo.git`;
+        const forkABare = `${root}/alice/repo.git`;
+        const forkBBare = `${root}/bob/repo.git`;
+        const seed = `${root}/seed`;
+        const workdir = `${root}/workdir`;
+        const upstreamUrl = `ssh://git@localhost${upstreamBare}`;
+        const forkAUrl = `ssh://git@localhost${forkABare}`;
+        const forkBUrl = `ssh://git@localhost${forkBBare}`;
+
+        await Deno.mkdir(`${root}/org`, { recursive: true });
+        await Deno.mkdir(`${root}/alice`, { recursive: true });
+        await Deno.mkdir(`${root}/bob`, { recursive: true });
+        await git(root, ["init", "--bare", "-b", "main", upstreamBare]);
+        await git(root, ["init", "--bare", "-b", "main", forkABare]);
+        await git(root, ["init", "--bare", "-b", "main", forkBBare]);
+
+        await git(root, ["clone", upstreamBare, seed]);
+        await git(seed, ["config", "user.email", "test@example.com"]);
+        await git(seed, ["config", "user.name", "Test"]);
+        await git(seed, ["config", "commit.gpgsign", "false"]);
+        await Deno.writeTextFile(`${seed}/base.txt`, "u1\n");
+        await git(seed, ["add", "base.txt"]);
+        await git(seed, ["commit", "-m", "U1"]);
+        await git(seed, ["push", "origin", "main"]);
+
+        // Create branch `fix` on forkA with a.txt.
+        await git(seed, ["checkout", "-b", "fix"]);
+        await Deno.writeTextFile(`${seed}/a.txt`, "from-alice\n");
+        await git(seed, ["add", "a.txt"]);
+        await git(seed, ["commit", "-m", "FA"]);
+        await git(seed, ["push", forkABare, "fix:refs/heads/fix"]);
+
+        // Create same-named branch `fix` on forkB with b.txt.
+        await git(seed, ["checkout", "-B", "fix", "main"]);
+        await Deno.writeTextFile(`${seed}/b.txt`, "from-bob\n");
+        await git(seed, ["add", "b.txt"]);
+        await git(seed, ["commit", "-m", "FB"]);
+        await git(seed, ["push", forkBBare, "fix:refs/heads/fix"]);
+
+        // Advance upstream main from U1 to U2.
+        await git(seed, ["checkout", "main"]);
+        await Deno.writeTextFile(`${seed}/base.txt`, "u2\n");
+        await git(seed, ["add", "base.txt"]);
+        await git(seed, ["commit", "-m", "U2"]);
+        await git(seed, ["push", "origin", "main"]);
+        const u2Sha = await git(upstreamBare, ["rev-parse", "refs/heads/main"]);
+
+        // One shared local checkout resolving real owner/repo ssh:// URLs locally.
+        await git(root, ["clone", upstreamBare, workdir]);
+        await git(workdir, ["config", "user.email", "test@example.com"]);
+        await git(workdir, ["config", "user.name", "Test"]);
+        await git(workdir, ["config", "commit.gpgsign", "false"]);
+        await git(workdir, ["remote", "set-url", "origin", upstreamUrl]);
+        await git(workdir, ["remote", "add", "upstream", upstreamUrl]);
+        await git(workdir, ["remote", "add", "forkA", forkAUrl]);
+        await git(workdir, ["remote", "add", "forkB", forkBUrl]);
+
+        const sentinel =
+          "0123456789abcdef0123456789abcdef01234567\t\trefs/heads/sentinel\n";
+        await Deno.writeTextFile(`${workdir}/.git/FETCH_HEAD`, sentinel);
+
+        const ctx = {
+          globalArgs: {},
+          definition: { id: "test", name: "pr-sweep", version: "1" },
+          signal: new AbortController().signal,
+          extensionFile: () => "",
+          writeResource: () => Promise.resolve({ name: "noop" }),
+          createFileWriter: () => ({
+            writeText: () =>
+              Promise.resolve({ name: "noop", path: "/dev/null" }),
+          }),
+          logger: { info: () => {}, warn: () => {}, error: () => {} },
+        };
+
+        const [resA, resB] = await Promise.all([
+          resyncBehindPrs(
+            {
+              upstreamRepo: "org/repo",
+              forkRepo: "alice/repo",
+              workdir,
+              agent: "kilo",
+              mainBranch: "main",
+              updateStrategy: strategy,
+            },
+            [{ number: 1, headRefName: "fix", baseRefName: "main" }],
+            new Map(),
+            ctx,
+          ),
+          resyncBehindPrs(
+            {
+              upstreamRepo: "org/repo",
+              forkRepo: "bob/repo",
+              workdir,
+              agent: "kilo",
+              mainBranch: "main",
+              updateStrategy: strategy,
+            },
+            [{ number: 2, headRefName: "fix", baseRefName: "main" }],
+            new Map(),
+            ctx,
+          ),
+        ]);
+
+        assertEquals(
+          resA.get(1)?.status,
+          "updated",
+          JSON.stringify(resA.get(1)),
+        );
+        assertEquals(
+          resB.get(2)?.status,
+          "updated",
+          JSON.stringify(resB.get(2)),
+        );
+
+        // Both forks descend from U2 and retain only their own commit's file.
+        const forkASha = await git(forkABare, ["rev-parse", "refs/heads/fix"]);
+        const forkBSha = await git(forkBBare, ["rev-parse", "refs/heads/fix"]);
+        await git(forkABare, ["merge-base", "--is-ancestor", u2Sha, forkASha]);
+        await git(forkBBare, ["merge-base", "--is-ancestor", u2Sha, forkBSha]);
+        const filesA =
+          (await git(forkABare, ["ls-tree", "--name-only", forkASha])).split(
+            "\n",
+          ).sort();
+        const filesB =
+          (await git(forkBBare, ["ls-tree", "--name-only", forkBSha])).split(
+            "\n",
+          ).sort();
+        assertEquals(filesA, ["a.txt", "base.txt"]);
+        assertEquals(filesB, ["b.txt", "base.txt"]);
+
+        // Shared FETCH_HEAD sentinel must remain untouched.
+        assertEquals(
+          await Deno.readTextFile(`${workdir}/.git/FETCH_HEAD`),
+          sentinel,
+        );
+
+        // Zero leaked refs/swamp-sweep/* refs or throwaway worktrees.
+        assertEquals(
+          await git(workdir, ["for-each-ref", "refs/swamp-sweep/"]),
+          "",
+        );
+        const worktrees = await git(workdir, [
+          "worktree",
+          "list",
+          "--porcelain",
+        ]);
+        assertEquals(
+          worktrees.split("\n").filter((l) => l.startsWith("worktree ")).length,
+          1,
+        );
+      } finally {
+        await Deno.remove(root, { recursive: true });
+      }
+    }
+  } finally {
+    if (prevGitSshCommand === undefined) Deno.env.delete("GIT_SSH_COMMAND");
+    else Deno.env.set("GIT_SSH_COMMAND", prevGitSshCommand);
+    await Deno.remove(sshShimDir, { recursive: true });
+  }
 });
