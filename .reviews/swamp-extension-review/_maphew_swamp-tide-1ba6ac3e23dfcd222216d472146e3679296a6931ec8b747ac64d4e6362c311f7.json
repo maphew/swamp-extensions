@@ -1,0 +1,82 @@
+{
+  "extension": "@maphew/swamp-tide",
+  "version": "2026.12.30.1",
+  "reviewedAt": "2026-12-30T22:52:19Z",
+  "dimensions": [
+    {
+      "id": "credentials-secrets",
+      "verdict": "pass",
+      "note": "No credentials, tokens or vaults; only unauthenticated public GETs to swamp-club.com (feed, registry search, leaderboard). Nothing sensitive logged."
+    },
+    {
+      "id": "logging-quality",
+      "verdict": "pass",
+      "note": "All 7 methods log info on entry and completion with structured placeholder props; source failures and degraded paths log warn."
+    },
+    {
+      "id": "error-handling",
+      "verdict": "pass",
+      "note": "Fetch, JSON and readModelData errors are wrapped with URL, status, cause and method context; validation throws before any write. Nits: non-OK error omits response body (swamp_tide.ts:1466); no Retry-After/backoff."
+    },
+    {
+      "id": "testing-completeness",
+      "verdict": "issue",
+      "note": "LOW, non-blocking. 61 tests pass with CI flags; deno check and lint clean; mutation check kills F1 (both layers), F2 and F3 mutants. Gaps confirmed by surviving mutants: no positive-control test that all-sources-OK with zero events still writes events-all-current; no ordering test for F5 (mock writeResource never rejects); primeTime leaderboard-read wrap (swamp_tide.ts:2038) untested; test file no longer deno-fmt clean (HEAD was)."
+    },
+    {
+      "id": "idempotency-resilience",
+      "verdict": "issue",
+      "note": "LOW, non-blocking, pre-existing. collectActivity assigns runEvents/registryEvents before writeSource (swamp_tide.ts:1844, :1872); if that write throws the source is recorded as failed with count 0 while its events still enter events-all-current. Fixed *-current instance names make reruns idempotent; F2 correctly preserves the prior events-all-current on outage."
+    },
+    {
+      "id": "api-contracts",
+      "verdict": "issue",
+      "note": "LOW-MEDIUM, non-blocking, pre-existing design first published in this version: silent truncation. collectRunHistory caps at limit (swamp_tide.ts:1027) and the registry loop stops at pages (:1511) with no truncated field in SourceEventsSchema (:51); leaderboard is fine (keeps API total). Review mechanical check #2 nominally treats this as a blocker. Response shapes otherwise validated defensively; pagination handled; no Retry-After/backoff over up to 30 sequential GETs per run."
+    },
+    {
+      "id": "resource-management",
+      "verdict": "pass",
+      "note": "No open handles or leaked temp files; all fetches use AbortSignal.timeout; formatter caches are bounded by the per-instance timezone."
+    },
+    {
+      "id": "published-surface-hygiene",
+      "verdict": "pass",
+      "note": "No IPs, internal hostnames, account IDs or secrets in README, fixtures or sources; push dry-run raises no safety warnings. Doc nit: README.md:27 still calls the bundled workflow the companion workflow."
+    },
+    {
+      "id": "schema-strictness",
+      "verdict": "pass",
+      "note": "All z.object schemas are strict (no passthrough/catchall/any); fast-xml-parser pinned at 5.12.2, zod@4 matches repo convention. Every writeResource payload matches its spec 1:1 across 7 call sites. Nit: EventsReportSchema.feedUrl description is inaccurate for events-all-current, which is hardcoded to multi-source (swamp_tide.ts:1981)."
+    },
+    {
+      "id": "lifetime-gc",
+      "verdict": "pass",
+      "note": "All 6 resources and the report file declare lifetime 30d and garbageCollection 10."
+    },
+    {
+      "id": "crud-completeness",
+      "verdict": "na",
+      "note": "Read-only analytics collector over public endpoints; no create/update/delete lifecycle to complete."
+    },
+    {
+      "id": "preflight-checks",
+      "verdict": "na",
+      "note": "No method mutates external resources; preflight labels do not apply."
+    },
+    {
+      "id": "instance-names",
+      "verdict": "pass",
+      "note": "Instance names are unique within every method execution; events, sourceEvents and leaderboard specs are shared across methods only with identical schemas."
+    },
+    {
+      "id": "data-access",
+      "verdict": "pass",
+      "note": "Reads go through ctx.readModelData/queryData, the same API and record shape as sibling published extensions (pr-sweep, handoff); no dataRepository access. Verified on the live datastore: tide's own records appear in 4 real shapes and each is excluded by both the CEL predicate and the post-filter (F1). Pre-existing: modelType workflow summary records are classified as method_run/unknown with a manual key (swamp_tide.ts:1000-1020). Unbounded-scan concern is tracked as myswamp-hnsu."
+    },
+    {
+      "id": "version-upgrades",
+      "verdict": "pass",
+      "note": "model.version and manifest are both 2026.12.30.1 with a matching upgrades entry; identity migration is correct because the existing events/heatmap/report schemas are unchanged. Also removes HEAD's model (.3) versus manifest (.4) drift."
+    }
+  ]
+}

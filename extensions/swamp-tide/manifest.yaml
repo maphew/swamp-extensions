@@ -1,8 +1,8 @@
 manifestVersion: 1
 name: "@maphew/swamp-tide"
-version: 2026.10.15.4
+version: 2026.12.30.1
 description: >-
-  Troll the swamp club activity logs to find when people (and their agents) are participating. Collects the club feed into a normalized event stream, then buckets it into a 7x24 participation heatmap with peak-slot detection, hour-of-day / weekday / day-of-month / daily trajectory charts, and a markdown tide report. Scheduled hourly by the companion swamp-tide workflow. Ships tide-view, a viewer that renders the latest report as a themed HTML page.
+  Troll the swamp club activity logs to find when people (and their agents) are participating. Collects the club feed, repo run history, extension registry activity, and public leaderboard snapshots into normalized event streams, then buckets them into a 7x24 participation heatmap with peak-slot detection, hour-of-day / weekday / day-of-month / daily trajectory charts, a markdown tide report, and a primeTime oracle answering when to post next. The bundled swamp-tide workflow runs collect + heatmap hourly; collectActivity and primeTime run via a companion oracle workflow (for example workflow-swamp-tide-oracle.yaml). Ships tide-view, a viewer that renders the latest report as a themed HTML page.
 repository: "https://github.com/maphew/swamp-extensions.git"
 license: MIT
 paths:
