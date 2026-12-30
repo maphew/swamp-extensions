@@ -121,6 +121,8 @@ const TempReportSchema = z.object({
   diskPath: z.string(),
 });
 
+const DecisionSchema = z.enum(["release", "hold", "skip"]);
+
 const BeadClaimSchema = z.object({
   id: z.string(),
   title: z.string(),
@@ -129,6 +131,29 @@ const BeadClaimSchema = z.object({
   startedAt: z.string().nullable(),
   leaseExpiresAt: z.string().nullable(),
   stale: z.boolean(),
+  decision: DecisionSchema.describe(
+    "Stale-claim guard decision: release, hold, or skip",
+  ),
+  reason: z.string().describe("Why the guard decided this"),
+  idleHours: z.number().nullable().describe(
+    "Hours since the claim's most recent activity; null when no timestamp is usable",
+  ),
+  lastActivityAt: z.string().nullable(),
+  labels: z.array(z.string()),
+  pinned: z.boolean().describe(
+    "bd's boolean pin; bd unclaim ignores it, so the guard must",
+  ),
+});
+
+const HeldClaimSchema = z.object({
+  id: z.string(),
+  reason: z.string(),
+});
+
+const FailedReleaseSchema = z.object({
+  id: z.string(),
+  code: z.number().int().nullable(),
+  error: z.string(),
 });
 
 const BeadsReportSchema = z.object({
@@ -138,6 +163,8 @@ const BeadsReportSchema = z.object({
   versionMismatch: z.boolean(),
   claims: z.array(BeadClaimSchema),
   staleClaims: z.array(BeadClaimSchema),
+  candidates: z.array(z.string()),
+  held: z.array(HeldClaimSchema),
   staleIssues: z.number().int(),
   orphans: z.array(z.object({
     id: z.string(),
@@ -149,6 +176,26 @@ const BeadsReportSchema = z.object({
     status: z.string(),
     message: z.string(),
   })),
+});
+
+const BeadUnclaimReportSchema = z.object({
+  checkedAt: z.string(),
+  projectDir: z.string(),
+  dryRun: z.boolean(),
+  idleHours: z.number(),
+  heartbeatWindowHours: z.number(),
+  claims: z.array(BeadClaimSchema).describe(
+    "Every in-progress claim with its guard decision and reason",
+  ),
+  candidates: z.array(z.string()),
+  released: z.array(z.string()),
+  failed: z.array(FailedReleaseSchema),
+  held: z.array(HeldClaimSchema),
+});
+
+const MarkdownReportSchema = z.object({
+  generatedAt: z.string(),
+  markdown: z.string(),
 });
 
 const AuditSchema = z.object({
@@ -184,7 +231,26 @@ const GlobalArgsSchema = z.object({
   ),
   bdBin: z.string().default("bd").describe("Beads CLI binary name or path"),
   staleClaimDays: z.number().default(7).describe(
-    "Age (days) after which an in-progress tracker claim is reported stale even when its lease has not expired",
+    "Legacy idle-age argument kept for backward compatibility; the stale-claim guard classifies with idleHours instead",
+  ),
+  idleHours: z.number().min(24).default(48).describe(
+    "Hours of no activity before a claim becomes releasable. Floored at 24 so a scheduled run can never surprise live work.",
+  ),
+  heartbeatWindowHours: z.number().positive().default(1).describe(
+    "A bd heartbeat newer than this means the session is alive and the claim is held",
+  ),
+  excludeLabels: z.array(z.string()).default(["needs-human", "pinned"])
+    .describe(
+      "Case-insensitive substring patterns; claims carrying any matching label are never released (they wait on a person)",
+    ),
+  allowlist: z.array(z.string()).default([]).describe(
+    "When non-empty, only these issue ids are eligible at all; everything else is held",
+  ),
+  actor: z.string().default("stale-claim-guard").describe(
+    "Audit actor stamped on each bd unclaim (the CAS assignee check protects the holder)",
+  ),
+  bdTimeoutMs: z.number().int().min(100).default(60_000).describe(
+    "Per-bd-command timeout in milliseconds",
   ),
   staleTempHours: z.number().default(24).describe(
     "Age (hours) after which matched temp debris is reported stale",
@@ -223,6 +289,47 @@ type SiblingClone = z.infer<typeof SiblingCloneSchema>;
 type SiblingsReport = z.infer<typeof SiblingsReportSchema>;
 type TempReport = z.infer<typeof TempReportSchema>;
 type BeadsReport = z.infer<typeof BeadsReportSchema>;
+type BeadClaim = z.infer<typeof BeadClaimSchema>;
+type BeadUnclaimReport = z.infer<typeof BeadUnclaimReportSchema>;
+type HeldClaim = z.infer<typeof HeldClaimSchema>;
+type FailedRelease = z.infer<typeof FailedReleaseSchema>;
+
+/** One `bd list --status=in_progress --json` row, as far as the guard reads it. */
+export interface Claim {
+  id: string;
+  title: string;
+  status: string;
+  assignee: string | null;
+  startedAt: string | null;
+  updatedAt: string | null;
+  heartbeatAt: string | null;
+  leaseExpiresAt: string | null;
+  /** bd's boolean pin; `unclaim` does not honour it, so the guard must. */
+  pinned: boolean;
+  labels: string[];
+}
+
+export type Decision = "release" | "hold" | "skip";
+
+export interface ClaimDecision {
+  id: string;
+  title: string;
+  assignee: string | null;
+  decision: Decision;
+  reason: string;
+  idleHours: number | null;
+  lastActivityAt: string | null;
+  leaseExpiresAt: string | null;
+  labels: string[];
+}
+
+export interface ClassifyOptions {
+  idleHours: number;
+  heartbeatWindowHours: number;
+  excludeLabels: string[];
+  allowlist: string[];
+  nowMs: number;
+}
 
 type FileHandle = { name: string };
 
@@ -294,6 +401,605 @@ async function stdout(
 ): Promise<string | null> {
   const result = await run(cmd, cwd, logger);
   return result && result.code === 0 ? result.stdout : null;
+}
+
+export interface BdResult {
+  code: number;
+  stdout: string;
+  stderr: string;
+}
+
+/** Fallback install dirs for bd when PATH is short (scheduled/cron hosts). */
+export function bdFallbackDirs(home: string | undefined): string[] {
+  return [
+    home ? `${home}/.local/bin` : "",
+    "/home/linuxbrew/.linuxbrew/bin",
+  ].filter((dir) => dir !== "");
+}
+
+/**
+ * Run a `bd` subcommand with a bounded timeout and fallback install dirs.
+ * Returns null when the binary cannot be found or the command cannot be
+ * spawned (including timeout), matching {@link run}'s null-as-unavailable
+ * convention while logging the cause at debug.
+ */
+export async function runBd(
+  bin: string,
+  args: string[],
+  dir: string,
+  timeoutMs: number,
+  logger?: Logger,
+): Promise<BdResult | null> {
+  const opts: Deno.CommandOptions = {
+    args,
+    cwd: dir,
+    stdout: "piped",
+    stderr: "piped",
+    signal: AbortSignal.timeout(timeoutMs),
+  };
+  let output: Deno.CommandOutput | undefined;
+  try {
+    // swamp-quality-ignore deno-command
+    output = await new Deno.Command(bin, opts).output();
+  } catch (error) {
+    if (error instanceof Deno.errors.NotFound) {
+      let last: unknown = error;
+      if (!bin.includes("/")) {
+        for (const candidate of bdFallbackDirs(Deno.env.get("HOME"))) {
+          try {
+            // swamp-quality-ignore deno-command
+            output = await new Deno.Command(`${candidate}/${bin}`, opts)
+              .output();
+            break;
+          } catch (inner) {
+            last = inner;
+          }
+        }
+      }
+      if (output === undefined) {
+        logger?.debug?.("bd binary not found: {bin}", {
+          bin,
+          error: last instanceof Error ? last.message : String(last),
+        });
+        return null;
+      }
+    } else {
+      logger?.debug?.("bd command failed to run: {cmd}", {
+        cmd: [bin, ...args].join(" "),
+        cwd: dir,
+        error: error instanceof Error ? error.message : String(error),
+      });
+      return null;
+    }
+  }
+  const decoder = new TextDecoder();
+  return {
+    code: output.code,
+    stdout: decoder.decode(output.stdout).trim(),
+    stderr: decoder.decode(output.stderr).trim(),
+  };
+}
+
+/** Run a bd subcommand and return stdout on success, otherwise null. */
+async function bdStdout(
+  bin: string,
+  args: string[],
+  dir: string,
+  timeoutMs: number,
+  logger?: Logger,
+): Promise<string | null> {
+  const result = await runBd(bin, args, dir, timeoutMs, logger);
+  return result && result.code === 0 ? result.stdout : null;
+}
+
+function rawAssignee(value: unknown): string | null {
+  return typeof value === "string" && value.trim() !== "" ? value : null;
+}
+
+/** Preserve whitespace-only and non-string non-null values so classifyClaim fails closed. */
+function rawStamp(value: unknown): string | null {
+  if (value === null || value === undefined || value === "") return null;
+  return typeof value === "string" ? value : `[non-string:${typeof value}]`;
+}
+
+/** Parse `bd list --status=in_progress --json` into the fields the guard uses. */
+export function parseClaims(json: string): Claim[] {
+  const parsed = JSON.parse(json) as Array<Record<string, unknown>>;
+  if (!Array.isArray(parsed)) {
+    throw new Error("bd list did not return an array");
+  }
+  return parsed.map((row) => ({
+    id: String(row.id ?? ""),
+    title: String(row.title ?? ""),
+    status: String(row.status ?? ""),
+    assignee: rawAssignee(row.assignee),
+    startedAt: rawStamp(row.started_at),
+    updatedAt: rawStamp(row.updated_at),
+    heartbeatAt: rawStamp(row.heartbeat_at),
+    leaseExpiresAt: rawStamp(row.lease_expires_at),
+    pinned: row.pinned === true,
+    labels: Array.isArray(row.labels)
+      ? (row.labels as unknown[]).map(String)
+      : [],
+  }));
+}
+
+export const RFC3339_RE =
+  /^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2}):(\d{2})(?:\.\d{1,9})?(?:Z|([+-])(\d{2}):(\d{2}))$/;
+
+/**
+ * Parse a strict RFC3339 / RFC3339Nano timestamp with explicit timezone.
+ * Rejects Go zero times (< 1970), date-only/truncated strings, naive local
+ * datetimes, and calendar rollovers like Feb 31.
+ */
+export function parseStamp(value: string | null): number | null {
+  if (value === null) return null;
+  const match = RFC3339_RE.exec(value);
+  if (!match) return null;
+  const year = Number(match[1]);
+  const month = Number(match[2]);
+  const day = Number(match[3]);
+  const hour = Number(match[4]);
+  const minute = Number(match[5]);
+  const second = Number(match[6]);
+  if (
+    year < 1970 || month < 1 || month > 12 || day < 1 || day > 31 ||
+    hour > 23 || minute > 59 || second > 59
+  ) {
+    return null;
+  }
+  const check = new Date(Date.UTC(year, month - 1, day));
+  if (
+    check.getUTCFullYear() !== year ||
+    check.getUTCMonth() !== month - 1 ||
+    check.getUTCDate() !== day
+  ) {
+    return null;
+  }
+  if (match[7]) {
+    const offH = Number(match[8]);
+    const offM = Number(match[9]);
+    if (offH > 23 || offM > 59) return null;
+  }
+  const at = Date.parse(value);
+  return Number.isFinite(at) && at > 0 ? at : null;
+}
+
+function round1(value: number): number {
+  return Math.round(value * 10) / 10;
+}
+
+function formatHours(hours: number): string {
+  if (hours < 1) return `${Math.max(0, Math.round(hours * 60))}m`;
+  return `${round1(hours)}h`;
+}
+
+/**
+ * Decide what to do with one claim. Pure and exported so the safety rules can
+ * be tested without a tracker: the ordering is the contract, and any hold is a
+ * deliberate "do not touch live or unknown work".
+ *
+ * A claim is released only when it is still `in_progress`, not pinned, not
+ * carrying an excluded label, allowed when the allowlist is non-empty, has an
+ * assignee for the compare-and-swap, has a parseable recent-enough activity
+ * timestamp older than `idleHours`, has no heartbeat inside
+ * `heartbeatWindowHours`, and has a recorded expired lease.
+ */
+export function classifyClaim(
+  claim: Claim,
+  opts: ClassifyOptions,
+): ClaimDecision {
+  const base = {
+    id: claim.id,
+    title: claim.title,
+    assignee: claim.assignee,
+    leaseExpiresAt: claim.leaseExpiresAt,
+    labels: claim.labels,
+  };
+  const decide = (
+    decision: Decision,
+    reason: string,
+    lastActivityAt: string | null,
+    idleHours: number | null,
+  ): ClaimDecision => ({
+    ...base,
+    decision,
+    reason,
+    lastActivityAt,
+    idleHours,
+  });
+
+  if (claim.status !== "in_progress") {
+    return decide("skip", `status is ${claim.status || "unknown"}`, null, null);
+  }
+
+  if (claim.pinned) {
+    return decide(
+      "hold",
+      "issue is pinned (bd's boolean pin; `unclaim` does not honour it)",
+      null,
+      null,
+    );
+  }
+
+  if (!Number.isFinite(opts.nowMs)) {
+    return decide(
+      "hold",
+      "invalid clock timestamp (failing closed)",
+      null,
+      null,
+    );
+  }
+
+  const normalizedExcludes = opts.excludeLabels
+    .map((p) => p.trim().toLowerCase())
+    .filter((p) => p !== "");
+  let excludedLabel: string | undefined;
+  let matchedPattern: string | undefined;
+  for (const label of claim.labels) {
+    const lower = label.toLowerCase();
+    const pattern = normalizedExcludes.find((p) => lower.includes(p));
+    if (pattern !== undefined) {
+      excludedLabel = label;
+      matchedPattern = pattern;
+      break;
+    }
+  }
+  if (excludedLabel !== undefined) {
+    return decide(
+      "hold",
+      `carries excluded label "${excludedLabel}" (matched "${matchedPattern}")`,
+      null,
+      null,
+    );
+  }
+
+  if (opts.allowlist.length > 0 && !opts.allowlist.includes(claim.id)) {
+    return decide("hold", "not on the allowlist for this run", null, null);
+  }
+
+  if (claim.assignee === null) {
+    return decide(
+      "hold",
+      "no assignee to compare-and-swap against",
+      null,
+      null,
+    );
+  }
+
+  const hasInvalidStamp = (value: string | null): boolean =>
+    value !== null && parseStamp(value) === null;
+  if (hasInvalidStamp(claim.heartbeatAt)) {
+    return decide(
+      "hold",
+      "unparseable heartbeat_at timestamp (failing closed)",
+      null,
+      null,
+    );
+  }
+  if (hasInvalidStamp(claim.updatedAt) || hasInvalidStamp(claim.startedAt)) {
+    return decide(
+      "hold",
+      "unparseable activity timestamp (failing closed)",
+      null,
+      null,
+    );
+  }
+
+  const stamps = [
+    ["updated_at", parseStamp(claim.updatedAt)],
+    ["started_at", parseStamp(claim.startedAt)],
+    ["heartbeat_at", parseStamp(claim.heartbeatAt)],
+  ] as const;
+  let last: { name: string; at: number } | null = null;
+  for (const [name, at] of stamps) {
+    if (at === null) continue;
+    if (last === null || at > last.at) last = { name, at };
+  }
+  if (last === null) {
+    return decide("hold", "no usable activity timestamp", null, null);
+  }
+
+  const elapsedHours = (opts.nowMs - last.at) / 3_600_000;
+  const lastIso = new Date(last.at).toISOString();
+
+  const heartbeat = parseStamp(claim.heartbeatAt);
+  const heartbeatAge = heartbeat === null
+    ? null
+    : (opts.nowMs - heartbeat) / 3_600_000;
+  if (heartbeatAge !== null && heartbeatAge <= opts.heartbeatWindowHours) {
+    return decide(
+      "hold",
+      `recent heartbeat ${formatHours(heartbeatAge)} ago (session alive)`,
+      lastIso,
+      round1(elapsedHours),
+    );
+  }
+
+  if (elapsedHours < opts.idleHours) {
+    return decide(
+      "hold",
+      `active ${
+        formatHours(elapsedHours)
+      } ago (under the ${opts.idleHours}h idle threshold)`,
+      lastIso,
+      round1(elapsedHours),
+    );
+  }
+
+  if (hasInvalidStamp(claim.leaseExpiresAt)) {
+    return decide(
+      "hold",
+      "unparseable lease_expires_at timestamp (failing closed)",
+      lastIso,
+      round1(elapsedHours),
+    );
+  }
+
+  const lease = parseStamp(claim.leaseExpiresAt);
+  if (lease === null) {
+    if (opts.allowlist.includes(claim.id)) {
+      return decide(
+        "release",
+        `idle ${
+          formatHours(elapsedHours)
+        } and explicitly allowlisted; no lease recorded to prove expiry`,
+        lastIso,
+        round1(elapsedHours),
+      );
+    }
+    return decide(
+      "hold",
+      "no lease recorded, so expiry cannot be proven (use the allowlist to release a known-abandoned claim)",
+      lastIso,
+      round1(elapsedHours),
+    );
+  }
+  if (lease > opts.nowMs) {
+    return decide(
+      "hold",
+      `lease still live for ${formatHours((lease - opts.nowMs) / 3_600_000)}`,
+      lastIso,
+      round1(elapsedHours),
+    );
+  }
+
+  return decide(
+    "release",
+    `idle ${
+      formatHours(elapsedHours)
+    } past the ${opts.idleHours}h threshold, lease expired, no heartbeat`,
+    lastIso,
+    round1(elapsedHours),
+  );
+}
+
+/** The exact `bd unclaim` argv. No `--force` path exists by construction. */
+export function unclaimArgs(
+  id: string,
+  assignee: string,
+  reason: string,
+  actor: string,
+): string[] {
+  return [
+    "unclaim",
+    id,
+    "--if-assignee",
+    assignee,
+    "--reason",
+    reason,
+    "--actor",
+    actor,
+  ];
+}
+
+/** Classify a batch with one clock, so every claim is judged at the same instant. */
+export function classifyClaims(
+  claims: Claim[],
+  opts: ClassifyOptions,
+): ClaimDecision[] {
+  return claims.map((claim) => classifyClaim(claim, opts));
+}
+
+function classifyOptions(g: GlobalArgs, nowMs: number): ClassifyOptions {
+  return {
+    idleHours: g.idleHours,
+    heartbeatWindowHours: g.heartbeatWindowHours,
+    excludeLabels: g.excludeLabels,
+    allowlist: g.allowlist,
+    nowMs,
+  };
+}
+
+function toBeadClaim(claim: Claim, decision: ClaimDecision): BeadClaim {
+  return {
+    id: claim.id,
+    title: claim.title,
+    status: claim.status,
+    assignee: claim.assignee,
+    startedAt: claim.startedAt,
+    leaseExpiresAt: claim.leaseExpiresAt,
+    stale: decision.decision === "release",
+    decision: decision.decision,
+    reason: decision.reason,
+    idleHours: decision.idleHours,
+    lastActivityAt: decision.lastActivityAt,
+    labels: claim.labels,
+    pinned: claim.pinned,
+  };
+}
+
+export interface BdResultLike {
+  code: number;
+  stdout: string;
+  stderr: string;
+}
+
+export interface ReleaseDeps {
+  opts: ClassifyOptions;
+  dryRun: boolean;
+  reason: string;
+  actor: string;
+  /** Re-read one claim immediately before releasing it; null means unreadable. */
+  reread: (id: string) => Promise<Claim | null>;
+  /** Run a `bd` argv (already includes `--if-assignee`; never `--force`). */
+  run: (args: string[]) => Promise<BdResultLike>;
+  logger?: Logger;
+}
+
+export interface ReleaseOutcome {
+  released: string[];
+  failed: FailedRelease[];
+}
+
+/**
+ * Release the candidates, re-reading each one first.
+ *
+ * The re-read closes the audit-to-release gap: `--if-assignee` only catches a
+ * different owner, not the same owner resuming and heartbeating in between. A
+ * claim that no longer classifies as `release` is recorded as a failure with
+ * the new reason, so it is accounted for and nothing live is touched.
+ */
+export async function releaseCandidates(
+  candidates: ClaimDecision[],
+  deps: ReleaseDeps,
+): Promise<ReleaseOutcome> {
+  const released: string[] = [];
+  const failed: FailedRelease[] = [];
+  const record = (failure: FailedRelease) => {
+    failed.push(failure);
+    deps.logger?.warn("Failed to release stale claim {id}: {error}", {
+      id: failure.id,
+      code: failure.code,
+      error: failure.error,
+    });
+  };
+  if (deps.dryRun) return { released, failed };
+
+  for (const candidate of candidates) {
+    let fresh: Claim | null;
+    try {
+      fresh = await deps.reread(candidate.id);
+    } catch (error) {
+      record({
+        id: candidate.id,
+        code: null,
+        error: `could not re-read claim before release: ${
+          error instanceof Error ? error.message : String(error)
+        }`,
+      });
+      continue;
+    }
+    if (fresh === null) {
+      record({
+        id: candidate.id,
+        code: null,
+        error: "could not re-read claim before release (no row returned)",
+      });
+      continue;
+    }
+
+    const recheck = classifyClaim(fresh, deps.opts);
+    if (recheck.decision !== "release") {
+      record({
+        id: candidate.id,
+        code: null,
+        error: `re-checked after the audit: ${recheck.reason}`,
+      });
+      continue;
+    }
+    if (fresh.assignee === null || fresh.assignee === "") {
+      record({
+        id: candidate.id,
+        code: null,
+        error: "no assignee to compare-and-swap against",
+      });
+      continue;
+    }
+
+    try {
+      const result = await deps.run(
+        unclaimArgs(fresh.id, fresh.assignee, deps.reason, deps.actor),
+      );
+      if (result.code === 0) {
+        released.push(fresh.id);
+      } else {
+        record({
+          id: fresh.id,
+          code: result.code,
+          error: (result.stderr || result.stdout || "bd unclaim failed").trim(),
+        });
+      }
+    } catch (error) {
+      record({
+        id: fresh.id,
+        code: null,
+        error: error instanceof Error ? error.message : String(error),
+      });
+    }
+  }
+  return { released, failed };
+}
+
+export interface ReapReportForRender {
+  checkedAt: string;
+  projectDir: string;
+  dryRun: boolean;
+  idleHours: number;
+  heartbeatWindowHours: number;
+  claims: Array<{
+    id: string;
+    decision: Decision;
+    idleHours: number | null;
+    reason: string;
+  }>;
+  candidates: string[];
+  released: string[];
+  failed: Array<{ id: string; error: string; code?: number | null }>;
+  held: Array<{ id: string; reason: string }>;
+}
+
+/** Build the markdown summary of one stale-claim pass. */
+export function renderReapReport(report: ReapReportForRender): string {
+  const lines: string[] = [];
+  lines.push(`# Stale-claim guard - ${report.checkedAt}`);
+  lines.push("");
+  lines.push(
+    report.dryRun
+      ? "**DRY RUN - nothing was released.** Every decision is shown so an operator can confirm the guard."
+      : "**LIVE RUN.** Only claims idle past the threshold with an expired lease and no recent heartbeat were released.",
+  );
+  lines.push("");
+  lines.push(`- project: \`${report.projectDir}\``);
+  lines.push(`- idle threshold: ${report.idleHours}h`);
+  lines.push(`- heartbeat window: ${report.heartbeatWindowHours}h`);
+  lines.push(`- candidates: ${report.candidates.length}`);
+  lines.push(`- released: ${report.released.length}`);
+  lines.push(`- failed: ${report.failed.length}`);
+  lines.push(`- held: ${report.held.length}`);
+  lines.push("");
+  if (report.claims.length === 0) {
+    lines.push("No in-progress claims. Quiet, healthy sweep.");
+  } else {
+    lines.push("| id | decision | idle | reason |");
+    lines.push("| --- | --- | --- | --- |");
+    for (const claim of report.claims) {
+      const idle = claim.idleHours === null ? "-" : `${claim.idleHours}h`;
+      lines.push(
+        `| ${claim.id} | ${claim.decision} | ${idle} | ${claim.reason} |`,
+      );
+    }
+  }
+  if (report.failed.length > 0) {
+    lines.push("");
+    lines.push("## Release failures");
+    lines.push("");
+    lines.push("These remain in_progress; nothing was force-released.");
+    for (const failure of report.failed) {
+      lines.push(`- ${failure.id}: ${failure.error}`);
+    }
+  }
+  return lines.join("\n");
 }
 
 /**
@@ -1109,6 +1815,8 @@ async function checkBeads(
     versionMismatch: false,
     claims: [],
     staleClaims: [],
+    candidates: [],
+    held: [],
     staleIssues: 0,
     orphans: [],
     doctor: [],
@@ -1116,7 +1824,13 @@ async function checkBeads(
   if (!present) return { report, findings };
 
   const bdBin = cfg.bdBin;
-  const versionOut = await stdout([bdBin, "--version"], dir, logger);
+  const versionOut = await bdStdout(
+    bdBin,
+    ["--version"],
+    dir,
+    cfg.bdTimeoutMs,
+    logger,
+  );
   if (versionOut === null) {
     findings.push({
       category: "beads",
@@ -1151,41 +1865,67 @@ async function checkBeads(
     });
   }
 
-  // Stuck claims: expired lease, or idle beyond staleClaimDays.
-  const inProgressOut = await stdout(
-    [bdBin, "list", "--status=in_progress", "--json"],
+  // Stuck claims: strict stale-claim guard (idle AND heartbeat AND lease AND
+  // labels/pin AND allowlist all hold a claim). `--limit 0` disables bd's
+  // default 50-row cap so no in-progress claim is silently invisible.
+  const inProgress = await runBd(
+    bdBin,
+    ["list", "--status=in_progress", "--json", "--limit", "0"],
     dir,
+    cfg.bdTimeoutMs,
     logger,
   );
-  if (inProgressOut) {
+  if (inProgress && inProgress.code === 0) {
     try {
-      const parsed = JSON.parse(inProgressOut) as Array<
-        Record<string, unknown>
-      >;
-      for (const issue of parsed) {
-        const lease = (issue.lease_expires_at as string | undefined) ?? null;
-        const started = (issue.started_at as string | undefined) ?? null;
-        const updated = (issue.updated_at as string | undefined) ?? null;
-        const expired = isExpired(lease, nowMs);
-        const idle = isOlderThan(updated ?? started, nowMs, cfg.staleClaimDays);
-        const stale = expired || idle;
-        const claim = {
-          id: String(issue.id ?? ""),
-          title: String(issue.title ?? ""),
-          status: String(issue.status ?? ""),
-          assignee: (issue.assignee as string | undefined) ?? null,
-          startedAt: started,
-          leaseExpiresAt: lease,
-          stale,
-        };
-        report.claims.push(claim);
-        if (stale) report.staleClaims.push(claim);
+      const claims = parseClaims(inProgress.stdout || "[]");
+      const decisions = classifyClaims(claims, classifyOptions(cfg, nowMs));
+      for (let i = 0; i < claims.length; i++) {
+        const entry = toBeadClaim(claims[i], decisions[i]);
+        report.claims.push(entry);
+        if (entry.decision === "release") {
+          report.staleClaims.push(entry);
+          report.candidates.push(entry.id);
+        } else if (entry.decision === "hold") {
+          report.held.push({ id: entry.id, reason: entry.reason });
+        }
       }
     } catch (error) {
+      const message = error instanceof Error ? error.message : String(error);
       logger.warn("Could not parse `bd list --status=in_progress --json`", {
-        error: error instanceof Error ? error.message : String(error),
+        error: message,
+      });
+      findings.push({
+        category: "beads",
+        severity: "warning",
+        message: "Could not parse `bd list --status=in_progress --json`",
+        detail: `Tracker claim checks are incomplete: ${message}`,
+        target: bdBin,
       });
     }
+  } else if (inProgress && inProgress.code !== 0) {
+    const detail = (inProgress.stderr || inProgress.stdout || "no output")
+      .trim();
+    logger.warn("`bd list --status=in_progress --json` failed", {
+      code: inProgress.code,
+      error: detail,
+    });
+    findings.push({
+      category: "beads",
+      severity: "warning",
+      message: "`bd list --status=in_progress --json` failed",
+      detail: `exit ${inProgress.code}: ${detail}`,
+      target: bdBin,
+    });
+  } else {
+    logger.warn("`bd list --status=in_progress --json` did not run", {});
+    findings.push({
+      category: "beads",
+      severity: "warning",
+      message: "`bd list --status=in_progress --json` did not run",
+      detail:
+        "Tracker binary was unavailable or timed out; claim checks are incomplete.",
+      target: bdBin,
+    });
   }
   for (const claim of report.staleClaims) {
     findings.push({
@@ -1193,12 +1933,18 @@ async function checkBeads(
       severity: "info",
       message: `Claim on ${claim.id} looks stale (${claim.title})`,
       detail:
-        "Lease expired or idle past the threshold. `unclaimStaleBeads` can release it.",
+        `${claim.reason}. \`unclaimStaleBeads\` can release it with --if-assignee.`,
       target: claim.id,
     });
   }
 
-  const staleOut = await stdout([bdBin, "stale", "--json"], dir, logger);
+  const staleOut = await bdStdout(
+    bdBin,
+    ["stale", "--json"],
+    dir,
+    cfg.bdTimeoutMs,
+    logger,
+  );
   if (staleOut) {
     try {
       const parsed = JSON.parse(staleOut);
@@ -1220,7 +1966,13 @@ async function checkBeads(
     });
   }
 
-  const orphansOut = await stdout([bdBin, "orphans", "--json"], dir, logger);
+  const orphansOut = await bdStdout(
+    bdBin,
+    ["orphans", "--json"],
+    dir,
+    cfg.bdTimeoutMs,
+    logger,
+  );
   if (orphansOut) {
     try {
       report.orphans = parseOrphans(orphansOut);
@@ -1244,26 +1996,46 @@ async function checkBeads(
 
   // Supported embedded-mode doctor checks; tolerate unsupported ones.
   for (const check of ["artifacts", "pollution", "conventions"]) {
-    const out = await stdout(
-      [bdBin, "doctor", `--check=${check}`, "--json"],
+    const out = await bdStdout(
+      bdBin,
+      ["doctor", `--check=${check}`, "--json"],
       dir,
+      cfg.bdTimeoutMs,
       logger,
     );
-    if (!out) continue;
+    if (!out) {
+      logger.warn(`\`bd doctor --check=${check} --json\` did not run`, {
+        check,
+      });
+      findings.push({
+        category: "beads",
+        severity: "warning",
+        message: `bd doctor --check=${check} did not run`,
+        detail: "Tracker diagnostics are incomplete; the check was skipped.",
+        target: check,
+      });
+      continue;
+    }
     try {
       const parsed = JSON.parse(out) as Record<string, unknown>;
       if (Array.isArray(parsed.checks)) {
         for (const c of parsed.checks as Array<Record<string, unknown>>) {
-          const status = String(c.status ?? "info");
+          const rawStatus = String(c.status ?? "info");
+          const status = rawStatus.toLowerCase();
           report.doctor.push({
             check: String(c.name ?? check),
-            status,
+            status: rawStatus,
             message: String(c.message ?? ""),
           });
           if (status !== "ok") {
+            const severity = status === "error"
+              ? "error"
+              : (status === "warning" || status === "warn")
+              ? "warning"
+              : "info";
             findings.push({
               category: "beads",
-              severity: status === "error" ? "error" : "info",
+              severity,
               message: `bd doctor ${String(c.name ?? check)}: ${c.message}`,
               detail: c.fix ? `fix: ${c.fix}` : null,
               target: String(c.name ?? check),
@@ -1282,8 +2054,16 @@ async function checkBeads(
         });
       }
     } catch (error) {
+      const message = error instanceof Error ? error.message : String(error);
       logger.warn(`Could not parse \`bd doctor --check=${check} --json\``, {
-        error: error instanceof Error ? error.message : String(error),
+        error: message,
+      });
+      findings.push({
+        category: "beads",
+        severity: "warning",
+        message: `Could not parse \`bd doctor --check=${check} --json\``,
+        detail: `Tracker diagnostics are incomplete: ${message}`,
+        target: check,
       });
     }
   }
@@ -1451,59 +2231,179 @@ async function pruneWorktrees(
   };
 }
 
+const DEFAULT_UNCLAIM_REASON =
+  "stale-claim-guard: claim idle past the threshold with an expired lease and no recent heartbeat; the owning session appears gone";
+
+async function listClaimsStrict(
+  cfg: GlobalArgs,
+  dir: string,
+  logger?: Logger,
+): Promise<Claim[]> {
+  const result = await runBd(
+    cfg.bdBin,
+    ["list", "--status=in_progress", "--json", "--limit", "0"],
+    dir,
+    cfg.bdTimeoutMs,
+    logger,
+  );
+  if (result === null) {
+    throw new Error(`${cfg.bdBin} is unavailable or timed out`);
+  }
+  if (result.code !== 0) {
+    throw new Error(
+      `bd list --status=in_progress failed (${result.code}): ${
+        result.stderr || result.stdout || "no output"
+      }`,
+    );
+  }
+  try {
+    return parseClaims(result.stdout || "[]");
+  } catch (error) {
+    throw new Error(
+      `could not parse bd list --status=in_progress --json: ${
+        error instanceof Error ? error.message : String(error)
+      }`,
+    );
+  }
+}
+
+async function rereadClaim(
+  cfg: GlobalArgs,
+  dir: string,
+  id: string,
+  logger?: Logger,
+): Promise<Claim | null> {
+  const result = await runBd(
+    cfg.bdBin,
+    ["show", id, "--json"],
+    dir,
+    cfg.bdTimeoutMs,
+    logger,
+  );
+  if (result === null) {
+    throw new Error(`${cfg.bdBin} is unavailable or timed out`);
+  }
+  if (result.code !== 0) {
+    throw new Error(
+      (result.stderr || result.stdout || `bd show ${id} failed`).trim(),
+    );
+  }
+  try {
+    // `bd show --json` returns an array even for one id.
+    return parseClaims(result.stdout || "[]")[0] ?? null;
+  } catch (error) {
+    throw new Error(
+      `could not parse bd show ${id} --json: ${
+        error instanceof Error ? error.message : String(error)
+      }`,
+    );
+  }
+}
+
 async function unclaimStaleBeads(
   args: { dryRun?: boolean; force?: boolean; reason?: string },
   ctx: ModelContext,
 ): Promise<{ dataHandles: FileHandle[] }> {
   const logger = ctx.logger;
   const cfg = GlobalArgsSchema.parse(ctx.globalArgs);
+  if (args.force === true) {
+    throw new Error(
+      "unclaimStaleBeads refuses force=true: releases use `bd unclaim --if-assignee` (atomic compare-and-swap), never --force",
+    );
+  }
   const dir = await resolveProjectDir(cfg.projectDir);
   const dryRun = args.dryRun ?? true;
-  const force = args.force ?? false;
-  const reason = args.reason ?? "housekeeping: stale claim";
-  const bdBin = cfg.bdBin;
+  const reason = args.reason ?? DEFAULT_UNCLAIM_REASON;
+  const nowMs = Date.now();
 
   ctx.logger.info("Releasing stale tracker claims in {dir} (dryRun={dryRun})", {
     dir,
     dryRun,
   });
 
-  const beadsReport = await checkBeads(dir, Date.now(), cfg, ctx.logger);
-  const candidates = beadsReport.report.staleClaims;
-
-  const released: string[] = [];
-  const failed: Array<{ id: string; error: string }> = [];
-  if (!dryRun) {
-    for (const claim of candidates) {
-      const cmd = [bdBin, "unclaim", claim.id, "--reason", reason];
-      if (force) cmd.push("--force");
-      const out = await run(cmd, dir, logger);
-      if (out && out.code === 0) {
-        released.push(claim.id);
-      } else {
-        failed.push({
-          id: claim.id,
-          error: (out?.stderr || out?.stdout || "bd unavailable").trim(),
-        });
-      }
-    }
+  if (!(await pathExists(`${dir}/.beads`))) {
+    ctx.logger.info(
+      "Skipping stale-claim release: no .beads/ directory in {dir}",
+      { dir },
+    );
+    const empty: BeadUnclaimReport = {
+      checkedAt: new Date().toISOString(),
+      projectDir: dir,
+      dryRun,
+      idleHours: cfg.idleHours,
+      heartbeatWindowHours: cfg.heartbeatWindowHours,
+      claims: [],
+      candidates: [],
+      released: [],
+      failed: [],
+      held: [],
+    };
+    return {
+      dataHandles: [
+        await ctx.writeResource("beadUnclaim", "bead-unclaim-current", empty),
+        await ctx.writeResource("reapReport", "reap-report-current", {
+          generatedAt: empty.checkedAt,
+          markdown: renderReapReport(empty),
+        }),
+      ],
+    };
   }
 
-  const report = {
+  const claims = await listClaimsStrict(cfg, dir, logger);
+  const opts = classifyOptions(cfg, nowMs);
+  const decisions = classifyClaims(claims, opts);
+  const candidates = decisions.filter((d) => d.decision === "release");
+
+  const { released, failed } = await releaseCandidates(candidates, {
+    opts,
+    dryRun,
+    reason,
+    actor: cfg.actor,
+    reread: (id) => rereadClaim(cfg, dir, id, logger),
+    run: async (argv) => {
+      const result = await runBd(
+        cfg.bdBin,
+        argv,
+        dir,
+        cfg.bdTimeoutMs,
+        logger,
+      );
+      if (result === null) {
+        throw new Error(`${cfg.bdBin} is unavailable or timed out`);
+      }
+      return result;
+    },
+    logger,
+  });
+
+  const report: BeadUnclaimReport = {
+    checkedAt: new Date().toISOString(),
     projectDir: dir,
     dryRun,
-    force,
-    candidates: candidates.map((c) => c.id),
+    idleHours: cfg.idleHours,
+    heartbeatWindowHours: cfg.heartbeatWindowHours,
+    claims: claims.map((claim, i) => toBeadClaim(claim, decisions[i])),
+    candidates: candidates.map((d) => d.id),
     released,
     failed,
+    held: decisions.filter((d) => d.decision === "hold").map((d) => ({
+      id: d.id,
+      reason: d.reason,
+    })),
   };
   ctx.logger.info(
-    dryRun ? "Would unclaim {n} stale bead(s)" : "Unclaimed {n} stale bead(s)",
-    { n: candidates.length },
+    dryRun
+      ? "Would unclaim {c} stale bead(s) (released {r}, failed {f})"
+      : "Unclaimed {r} of {c} stale bead(s), {f} failed",
+    { r: released.length, c: candidates.length, f: failed.length },
   );
   return {
     dataHandles: [
       await ctx.writeResource("beadUnclaim", "bead-unclaim-current", report),
+      await ctx.writeResource("reapReport", "reap-report-current", {
+        generatedAt: report.checkedAt,
+        markdown: renderReapReport(report),
+      }),
     ],
   };
 }
@@ -1582,7 +2482,7 @@ const CleanReportSchema = z.object({
 
 export const model = {
   type: "@maphew/housekeeping",
-  version: "2026.11.05.1",
+  version: "2026.12.30.1",
   upgrades: [
     {
       toVersion: "2026.10.15.2",
@@ -1618,6 +2518,12 @@ export const model = {
       toVersion: "2026.11.05.1",
       description:
         "Log subprocess spawn failures at debug, naming the command, cwd, and error, instead of returning null silently; the audit result is unchanged (null stays null). No schema, method, or resource changes",
+      upgradeAttributes: (old: Record<string, unknown>) => old,
+    },
+    {
+      toVersion: "2026.12.30.1",
+      description:
+        "Replace the lease-expiry-or-idle claim check with the strict stale-claim activity guard (idleHours, heartbeat window, expired lease, pinned and excluded-label holds, optional allowlist, bd show re-check before compare-and-swap release with bd unclaim --if-assignee --reason --actor and never --force); add bd fallback dirs and timeout; propagate bd doctor warning severity so warnings produce verdict issues; add the @maphew/housekeeping/landing model and report",
       upgradeAttributes: (old: Record<string, unknown>) => old,
     },
   ],
@@ -1662,8 +2568,15 @@ export const model = {
       garbageCollection: 10,
     },
     beadUnclaim: {
-      description: "Stale-claim release candidate/result",
-      schema: CleanReportSchema,
+      description:
+        "Stale-claim activity guard decisions and compare-and-swap release result",
+      schema: BeadUnclaimReportSchema,
+      lifetime: "30d" as const,
+      garbageCollection: 10,
+    },
+    reapReport: {
+      description: "Markdown summary of one stale-claim unclaim pass",
+      schema: MarkdownReportSchema,
       lifetime: "30d" as const,
       garbageCollection: 10,
     },
@@ -1700,13 +2613,13 @@ export const model = {
     },
     unclaimStaleBeads: {
       description:
-        "Release tracker claims whose lease expired or went idle. Dry-run by default.",
+        "Release claims the stale-claim activity guard decides are safe via bd unclaim --if-assignee (never --force). Dry-run by default.",
       arguments: z.object({
         dryRun: z.boolean().default(true),
         force: z.boolean().default(false).describe(
-          "Pass --force to release another actor's claim",
+          "Deprecated: force=true is rejected; releases always use bd unclaim --if-assignee",
         ),
-        reason: z.string().optional(),
+        reason: z.string().min(1).optional(),
       }),
       execute: unclaimStaleBeads,
     },

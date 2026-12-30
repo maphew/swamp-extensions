@@ -127,6 +127,11 @@ async function fakeBd(
   root: string,
   opts: {
     inProgress?: string;
+    doctorJson?: string;
+    listExitCode?: number;
+    listStderr?: string;
+    doctorExitCode?: number;
+    doctorStderr?: string;
     unclaimExitCode?: number;
     unclaimStderr?: string;
   } = {},
@@ -134,16 +139,32 @@ async function fakeBd(
   const bin = `${root}/bd`;
   const log = `${root}/bd.log`;
   const inProgress = opts.inProgress ?? "[]";
+  const doctorJson = opts.doctorJson ?? "{}";
   const unclaimExit = opts.unclaimExitCode ?? 0;
   const unclaimStderr = opts.unclaimStderr ?? "";
+  const listExit = opts.listExitCode ?? 0;
+  const listStderr = opts.listStderr ?? "";
+  const doctorExit = opts.doctorExitCode ?? 0;
+  const doctorStderr = opts.doctorStderr ?? "";
   const script = `#!/bin/sh
 echo "$@" >> '${log}'
 case "$1" in
   --version) echo "bd version 1.3.1" ;;
-  list) printf '%s' '${inProgress}' ;;
+  list)
+    if [ ${listExit} -ne 0 ]; then
+      echo '${listStderr}' >&2
+      exit ${listExit}
+    fi
+    printf '%s' '${inProgress}' ;;
+  show) printf '%s' '${inProgress}' ;;
   stale) echo "[]" ;;
   orphans) echo "null" ;;
-  doctor) echo "{}" ;;
+  doctor)
+    if [ ${doctorExit} -ne 0 ]; then
+      echo '${doctorStderr}' >&2
+      exit ${doctorExit}
+    fi
+    printf '%s' '${doctorJson}' ;;
   unclaim)
     if [ ${unclaimExit} -ne 0 ]; then
       echo '${unclaimStderr}' >&2
@@ -524,19 +545,40 @@ Deno.test("unclaimStaleBeads dry-run reports candidates and never calls bd uncla
     await method("unclaimStaleBeads")({}, ctx);
 
     const data = dataOf(rec, "bead-unclaim-current") as {
+      checkedAt: string;
+      projectDir: string;
       dryRun: boolean;
+      idleHours: number;
+      heartbeatWindowHours: number;
+      claims: Array<Record<string, unknown>>;
       candidates: string[];
       released: string[];
+      failed: unknown[];
+      held: Array<{ id: string; reason: string }>;
     };
     assertEquals(data.dryRun, true);
+    assertEquals(typeof data.checkedAt, "string");
+    assertEquals(data.projectDir, repo);
+    assertEquals(data.idleHours, 48);
+    assertEquals(data.heartbeatWindowHours, 1);
+    assertEquals(data.claims.length, 1);
+    assertEquals(data.claims[0].id, "myswamp-stale");
+    assertEquals(data.claims[0].decision, "release");
     assertEquals(data.candidates, ["myswamp-stale"]);
     assertEquals(data.released, []);
+    assertEquals(data.failed, []);
+    assertEquals(data.held, []);
+    const report = dataOf(rec, "reap-report-current") as {
+      generatedAt: string;
+      markdown: string;
+    };
+    assertStringIncludes(report.markdown, "**DRY RUN");
     const calls = await Deno.readTextFile(log);
     assert(!calls.includes("unclaim"), "dry-run must not invoke bd unclaim");
   });
 });
 
-Deno.test("unclaimStaleBeads releases each candidate with the given reason", async () => {
+Deno.test("unclaimStaleBeads releases each candidate with CAS flags and the given reason", async () => {
   await withTmp(async (root) => {
     const repo = await makeRepo(root);
     await markBeads(repo);
@@ -555,7 +597,34 @@ Deno.test("unclaimStaleBeads releases each candidate with the given reason", asy
     assertEquals(data.released, ["myswamp-stale"]);
     assertEquals(data.failed, []);
     const calls = await Deno.readTextFile(log);
-    assertStringIncludes(calls, "unclaim myswamp-stale --reason test sweep");
+    assertStringIncludes(
+      calls,
+      "show myswamp-stale --json",
+    );
+    assertStringIncludes(
+      calls,
+      "unclaim myswamp-stale --if-assignee pi-dead --reason test sweep --actor stale-claim-guard",
+    );
+    assert(!calls.includes("--force"), "--force must never be passed");
+    const report = dataOf(rec, "reap-report-current") as { markdown: string };
+    assertStringIncludes(report.markdown, "**LIVE RUN.**");
+  });
+});
+
+Deno.test("unclaimStaleBeads rejects force=true before calling bd", async () => {
+  await withTmp(async (root) => {
+    const repo = await makeRepo(root);
+    await markBeads(repo);
+    const { bin, log } = await fakeBd(root, { inProgress: expiredClaim });
+    const { ctx } = makeCtx({ projectDir: repo, bdBin: bin });
+
+    await assertRejects(
+      () => method("unclaimStaleBeads")({ dryRun: false, force: true }, ctx),
+      Error,
+      "refuses force=true",
+    );
+    const calls = await Deno.readTextFile(log).catch(() => "");
+    assert(!calls.includes("unclaim"), "force=true must not invoke bd unclaim");
   });
 });
 
@@ -574,11 +643,287 @@ Deno.test("unclaimStaleBeads collects bd failures per item instead of throwing",
 
     const data = dataOf(rec, "bead-unclaim-current") as {
       released: string[];
-      failed: Array<{ id: string; error: string }>;
+      failed: Array<{ id: string; code: number | null; error: string }>;
     };
     assertEquals(data.released, []);
     assertEquals(data.failed.map((f) => f.id), ["myswamp-stale"]);
+    assertEquals(data.failed[0].code, 1);
     assertStringIncludes(data.failed[0].error, "already claimed");
+    const warn = rec.logs.find((l) =>
+      l.level === "warn" && l.props?.id === "myswamp-stale"
+    );
+    assert(warn, "expected a warn log for the failed release id");
+    const summary = rec.logs.find((l) =>
+      l.msg.includes("stale bead(s)") && l.msg.includes("failed")
+    );
+    assert(summary, "expected a summary log naming actual counts");
+    assertEquals(summary.props?.r, 0);
+    assertEquals(summary.props?.c, 1);
+    assertEquals(summary.props?.f, 1);
+  });
+});
+
+Deno.test("unclaimStaleBeads throws when bd list fails or bd is missing", async () => {
+  await withTmp(async (root) => {
+    const repo = await makeRepo(root);
+    await markBeads(repo);
+    const failing = await fakeBd(root, {
+      listExitCode: 2,
+      listStderr: "tracker unavailable",
+    });
+    const bad = makeCtx({ projectDir: repo, bdBin: failing.bin });
+    await assertRejects(
+      () => method("unclaimStaleBeads")({}, bad.ctx),
+      Error,
+      "bd list --status=in_progress failed (2)",
+    );
+    const missing = makeCtx({
+      projectDir: repo,
+      bdBin: `${root}/no-such-bd`,
+    });
+    await assertRejects(
+      () => method("unclaimStaleBeads")({}, missing.ctx),
+      Error,
+      "unavailable or timed out",
+    );
+  });
+});
+
+Deno.test("unclaimStaleBeads preflights .beads/ and skips bd when absent", async () => {
+  await withTmp(async (root) => {
+    const repo = await makeRepo(root);
+    const { bin, log } = await fakeBd(root, { inProgress: expiredClaim });
+    const { ctx, rec } = makeCtx({ projectDir: repo, bdBin: bin });
+
+    await method("unclaimStaleBeads")({}, ctx);
+
+    const data = dataOf(rec, "bead-unclaim-current") as {
+      claims: unknown[];
+      candidates: unknown[];
+      released: unknown[];
+      failed: unknown[];
+      held: unknown[];
+    };
+    assertEquals(data.claims, []);
+    assertEquals(data.candidates, []);
+    assertEquals(data.released, []);
+    assertEquals(data.failed, []);
+    assertEquals(data.held, []);
+    assert(
+      rec.logs.some((l) => l.msg.includes("no .beads/ directory")),
+      "expected a clear preflight log message",
+    );
+    await assertRejects(() => Deno.readTextFile(log), Deno.errors.NotFound);
+  });
+});
+
+Deno.test("check maps bd doctor warn status to a warning and verdict issues", async () => {
+  await withTmp(async (root) => {
+    const repo = await makeRepo(root);
+    await markBeads(repo);
+    const { bin } = await fakeBd(root, {
+      doctorJson: JSON.stringify({
+        checks: [{
+          name: "conventions",
+          status: "warn",
+          message: "minor convention drift",
+        }],
+      }),
+    });
+    const { ctx, rec } = makeCtx({
+      projectDir: repo,
+      includeTemp: false,
+      bdBin: bin,
+    });
+
+    await method("check")({}, ctx);
+
+    const audit = dataOf(rec, "audit-current") as {
+      verdict: string;
+      warningCount: number;
+      findings: Array<{ severity: string; message: string }>;
+    };
+    assertEquals(audit.verdict, "issues");
+    assert(audit.warningCount >= 1, "doctor warn must reach warningCount");
+    assert(
+      audit.findings.some((f) =>
+        f.severity === "warning" && f.message.includes("minor convention drift")
+      ),
+    );
+  });
+});
+
+Deno.test("check maps bd doctor error status to an error finding and verdict error", async () => {
+  await withTmp(async (root) => {
+    const repo = await makeRepo(root);
+    await markBeads(repo);
+    const { bin } = await fakeBd(root, {
+      doctorJson: JSON.stringify({
+        checks: [{
+          name: "pollution",
+          status: "error",
+          message: "polluted journal",
+        }],
+      }),
+    });
+    const { ctx, rec } = makeCtx({
+      projectDir: repo,
+      includeTemp: false,
+      bdBin: bin,
+    });
+
+    await method("check")({}, ctx);
+
+    const audit = dataOf(rec, "audit-current") as {
+      verdict: string;
+      errorCount: number;
+      findings: Array<{ severity: string; message: string }>;
+    };
+    assertEquals(audit.verdict, "error");
+    assert(audit.errorCount >= 1, "doctor error must reach errorCount");
+    assert(
+      audit.findings.some((f) =>
+        f.severity === "error" && f.message.includes("polluted journal")
+      ),
+    );
+  });
+});
+
+Deno.test("check passes --limit 0 to bd list", async () => {
+  await withTmp(async (root) => {
+    const repo = await makeRepo(root);
+    await markBeads(repo);
+    const { bin, log } = await fakeBd(root, { inProgress: "[]" });
+    const { ctx } = makeCtx({
+      projectDir: repo,
+      includeTemp: false,
+      bdBin: bin,
+    });
+
+    await method("check")({}, ctx);
+
+    const calls = await Deno.readTextFile(log);
+    assertStringIncludes(
+      calls,
+      "list --status=in_progress --json --limit 0",
+    );
+  });
+});
+
+Deno.test("check emits a warning finding when bd list fails or returns malformed JSON", async () => {
+  await withTmp(async (root) => {
+    const repo = await makeRepo(root);
+    await markBeads(repo);
+    const malformed = await fakeBd(root, { inProgress: "not json{" });
+    const bad1 = makeCtx({
+      projectDir: repo,
+      includeTemp: false,
+      bdBin: malformed.bin,
+    });
+    await method("check")({}, bad1.ctx);
+    const audit1 = dataOf(bad1.rec, "audit-current") as {
+      verdict: string;
+      findings: Array<{ severity: string; message: string }>;
+    };
+    assertEquals(audit1.verdict, "issues");
+    assert(
+      audit1.findings.some((f) =>
+        f.severity === "warning" &&
+        f.message.includes("Could not parse `bd list")
+      ),
+    );
+
+    const failing = await fakeBd(root, {
+      listExitCode: 1,
+      listStderr: "list failed",
+    });
+    const bad2 = makeCtx({
+      projectDir: repo,
+      includeTemp: false,
+      bdBin: failing.bin,
+    });
+    await method("check")({}, bad2.ctx);
+    const audit2 = dataOf(bad2.rec, "audit-current") as {
+      verdict: string;
+      findings: Array<{ severity: string; message: string }>;
+    };
+    assertEquals(audit2.verdict, "issues");
+    assert(
+      audit2.findings.some((f) =>
+        f.severity === "warning" &&
+        f.message.includes("`bd list --status=in_progress --json` failed")
+      ),
+    );
+  });
+});
+
+Deno.test("check emits a warning finding when bd doctor fails", async () => {
+  await withTmp(async (root) => {
+    const repo = await makeRepo(root);
+    await markBeads(repo);
+    const { bin } = await fakeBd(root, {
+      doctorExitCode: 1,
+      doctorStderr: "doctor exploded",
+    });
+    const { ctx, rec } = makeCtx({
+      projectDir: repo,
+      includeTemp: false,
+      bdBin: bin,
+    });
+
+    await method("check")({}, ctx);
+
+    const audit = dataOf(rec, "audit-current") as {
+      verdict: string;
+      findings: Array<{ severity: string; message: string }>;
+    };
+    assertEquals(audit.verdict, "issues");
+    assert(
+      audit.findings.some((f) =>
+        f.severity === "warning" && f.message.includes("bd doctor")
+      ),
+    );
+  });
+});
+
+Deno.test("check maps bd doctor warning status to a warning and verdict issues (myswamp-wke0)", async () => {
+  await withTmp(async (root) => {
+    const repo = await makeRepo(root);
+    await markBeads(repo);
+    const { bin } = await fakeBd(root, {
+      doctorJson: JSON.stringify({
+        checks: [{
+          name: "artifacts",
+          status: "warning",
+          message: "missing recommended sections",
+        }],
+      }),
+    });
+    const { ctx, rec } = makeCtx({
+      projectDir: repo,
+      includeTemp: false,
+      bdBin: bin,
+    });
+
+    await method("check")({}, ctx);
+
+    const audit = dataOf(rec, "audit-current") as {
+      verdict: string;
+      warningCount: number;
+      findings: Array<{ severity: string; message: string }>;
+    };
+    assertEquals(audit.verdict, "issues");
+    assert(audit.warningCount >= 1, "doctor warning must reach warningCount");
+    const beads = dataOf(rec, "beads-current") as {
+      doctor: Array<{ status: string }>;
+    };
+    assert(beads.doctor.some((d) => d.status === "warning"));
+    assert(
+      audit.findings.some((f) =>
+        f.severity === "warning" &&
+        f.message.includes("missing recommended sections")
+      ),
+    );
   });
 });
 

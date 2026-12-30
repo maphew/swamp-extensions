@@ -1,0 +1,82 @@
+{
+  "extension": "@maphew/housekeeping",
+  "version": "2026.12.30.1",
+  "reviewedAt": "2026-12-30T22:51:36Z",
+  "dimensions": [
+    {
+      "id": "credentials-secrets",
+      "verdict": "pass",
+      "note": "No secrets handled or stored. landingEnvironment passes the inherited env to git/bd children but nothing is logged; tests assert private failure detail never reaches the snapshot. Published files contain no personal paths, tokens, or IPv4 literals (only the standard Linuxbrew prefix)."
+    },
+    {
+      "id": "logging-quality",
+      "verdict": "issue",
+      "note": "Low. (1) landing.ts:57 message uses {n} but properties are repositories/actor/timeoutMs, so the count never renders (introduced with the M3 fix; tests only check msg.includes). (2) Same class as M1, pre-existing and byte-identical to HEAD: cleanTemp logs 'Removed {n}' with n=candidates.length (housekeeping.ts:2456; reproduced: logged 2 when 1 removed, 1 failed) and pruneWorktrees logs 'Pruned {n}' from candidates and reports a locked worktree as pruned (housekeeping.ts:2214, 2219). M1 itself is fixed and tested."
+    },
+    {
+      "id": "error-handling",
+      "verdict": "issue",
+      "note": "Low, pre-existing, non-blocking. M4 is fixed for bd list and bd doctor, but bd stale and bd orphans failures still produce no finding and no log (housekeeping.ts:1941-1958, 1969-1985; reproduced: both exit 1 -> verdict healthy, 0 findings, 0 warn logs). bd doctor non-zero exit is reported as 'did not run' without exit code/stderr (housekeeping.ts:2006). pruneWorktrees swallows a non-zero git exit into the resource. Mutating paths fail closed: unclaimStaleBeads throws before any write or release, and the re-read veto plus bd unclaim --if-assignee CAS were verified against real bd 1.4.2."
+    },
+    {
+      "id": "testing-completeness",
+      "verdict": "pass",
+      "note": "93 tests pass with dolt (real git fixtures, real Dolt fixture, real child reaping); 92 pass and the Dolt fixture is cleanly ignored with PATH=/usr/bin:/bin (B1 fixed). L5 coverage present: warn/warning/error doctor statuses, --limit 0, listClaimsStrict throw, multi-repo table, model.methods.collect.execute. Gaps (non-blocking): no real-bd fixture (the mutating argv is exercised only via the fake; verified manually against bd 1.4.2), reason='' rejection untested, unclaimStaleBeads' own --limit 0 unasserted, listClaimsStrict unparseable-JSON path untested."
+    },
+    {
+      "id": "idempotency-resilience",
+      "verdict": "pass",
+      "note": "unclaimStaleBeads is re-run safe: released claims leave in_progress, every release is a bd --if-assignee compare-and-swap after a fresh bd show re-classification, and per-id failures are isolated. cleanTemp isolates failures per entry; already-gone paths drop out. pruneWorktrees is idempotent via git."
+    },
+    {
+      "id": "api-contracts",
+      "verdict": "pass",
+      "note": "No HTTP calls. CLI contracts verified against real bd 1.4.2 on a disposable tracker: all flags exist (--readonly, --sandbox, --dolt-auto-commit off, --limit 0 = unlimited, --if-assignee/--reason/--actor, --include-*); heartbeat_at/lease_expires_at/updated_at/started_at/pinned/labels match bd schema as strict RFC3339; bd show --json is a one-element array; doctor's three per-check shapes (total_count, polluted_count, checks[]) and bd orphans literal null are all handled; BEADS_DIR is honored; embedded-mode bd sql error text is matched. Responses are validated before field access."
+    },
+    {
+      "id": "resource-management",
+      "verdict": "pass",
+      "note": "bd commands are bounded by AbortSignal.timeout; landing probes SIGKILL and reap the direct child on timeout/cancel (tested against real processes) and strip git routing env. No temp files are created. Low, pre-existing: run() at housekeeping.ts:368 has no timeout for git/du/pgrep/df, so a hung command would hang check."
+    },
+    {
+      "id": "published-surface-hygiene",
+      "verdict": "pass",
+      "note": "README, manifest and packaged sources use placeholders (/path/to/repo, your-actor); the only absolute path is the standard Linuxbrew prefix. Tests use /home/me and example.invalid. No IPs, account ids, tokens or personal paths."
+    },
+    {
+      "id": "schema-strictness",
+      "verdict": "pass",
+      "note": "All specs are plain z.object (Zod 4 default strip), no .passthrough(); every write matches its spec 1:1 and the landing snapshot round-trips through LandingSnapshot.parse. Nit: BeadUnclaimReportSchema (housekeeping.ts:181) has no present/skipped marker, so a no-.beads/ preflight skip is indistinguishable from a real zero-claim run in the written resource and reap report."
+    },
+    {
+      "id": "lifetime-gc",
+      "verdict": "pass",
+      "note": "Every resource and file spec sets both lifetime and garbageCollection: audit/git/worktrees/temp/beads and the report file 7d/10; worktreePrune/beadUnclaim/reapReport/tempClean 30d/10; landing snapshot 7d/5."
+    },
+    {
+      "id": "crud-completeness",
+      "verdict": "na",
+      "note": "Read-only audit and landing observer plus explicitly gated cleanup methods; no resource lifecycle to create/update/delete/sync."
+    },
+    {
+      "id": "preflight-checks",
+      "verdict": "pass",
+      "note": "Every mutation defaults to dryRun=true; unclaimStaleBeads adds a .beads/ presence preflight (L2), rejects force=true before touching bd, classifies with a fail-closed guard and re-reads each candidate before the CAS release; cleanTemp applies a staleness threshold; no labeled policy/live preflight exists by design. Residual noted under schema-strictness: the skip is logged but not recorded in the resource."
+    },
+    {
+      "id": "instance-names",
+      "verdict": "pass",
+      "note": "Unique per execution and non-colliding across methods: audit/git/worktrees/temp/beads-current + report-current; worktree-prune-current; bead-unclaim-current + reap-report-current; temp-clean-current; snapshot/landing-current. CleanReportSchema is shared by two methods under distinct instances with compatible shapes (its optional 'released' field is never written; harmless)."
+    },
+    {
+      "id": "data-access",
+      "verdict": "pass",
+      "note": "No method reads back stored state directly. The landing report reads only its own execution's pinned handle via dataRepository.getContent and returns unknown on failed status, missing handle, or invalid data (tested)."
+    },
+    {
+      "id": "version-upgrades",
+      "verdict": "pass",
+      "note": "Both models declare version 2026.12.30.1 matching the manifest, each with a described upgrades entry (landing.ts:338 has the L4 description); identity upgradeAttributes is correct since new global args all have defaults. The manifest-only 2026.11.23.2 bump has no entry, which predates this change and needs no attribute migration. Cosmetic: test files are not deno fmt-clean (housekeeping_test.ts regressed from HEAD) and carry 12 require-await lint hits; published sources are clean and the quality gate passes."
+    }
+  ]
+}

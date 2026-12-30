@@ -60,19 +60,23 @@ re-run with `dryRun=false`.
 # Remove worktree entries whose path no longer exists on disk
 swamp model method run housekeeping pruneWorktrees --input dryRun=false
 
-# Release tracker claims whose lease expired / went idle
+# Release tracker claims the stale-claim guard decides are safe
 swamp model method run housekeeping unclaimStaleBeads
 swamp model method run housekeeping unclaimStaleBeads --input dryRun=false
-# add --input force=true to release another actor's claim
 
 # Delete matched temp debris older than staleTempHours
 swamp model method run housekeeping cleanTemp
 swamp model method run housekeeping cleanTemp --input dryRun=false --input force=true
 ```
 
-`unclaimStaleBeads` deliberately does **not** force by default: bd only lets the
-current assignee release its own claim, and letting an expired lease reclaim
-work is usually safer than clobbering a live session.
+`unclaimStaleBeads` never forces: releases use `bd unclaim <id> --if-assignee
+<assignee> --reason <reason> --actor <actor>`, bd's atomic compare-and-swap.
+Passing `force=true` is rejected with an explicit error. Each candidate is
+re-read with `bd show <id> --json` and re-classified immediately before
+release, so a claim resumed or taken by another actor is left alone and
+recorded as a per-id failure. Alongside the first resource
+(`bead-unclaim-current`), the method writes a markdown summary as
+`reap-report-current`.
 
 ## What it checks
 
@@ -83,7 +87,7 @@ work is usually safer than clobbering a live session.
 | `temp`      | configured globs under `$TMPDIR` + project root, age + size, stale marker |
 | `process`   | leftover processes matching `processPatterns` (default `dolt sql-server`) |
 | `disk`      | free space below 2 GiB on the project filesystem                       |
-| `beads`     | `bd` version vs `.beads/.local_version`, expired/idle in-progress claims, `bd stale`, `bd orphans`, `bd doctor --check=artifacts\|pollution\|conventions` |
+| `beads`     | `bd` version vs `.beads/.local_version`, stale-claim activity guard decisions (`bd list --status=in_progress --json --limit 0`), `bd stale`, `bd orphans`, `bd doctor --check=artifacts\|pollution\|conventions` (doctor warnings count toward the verdict) |
 
 The sibling-clone scan is read-only and notice-only. `git worktree list` cannot
 see clones made with `git clone <url> <dir>`, so the worktrees check also lists
@@ -103,7 +107,13 @@ Global arguments (per model instance):
 | `projectDir`      | `.`                                  | Repository root to audit                            |
 | `defaultBranch`   | auto (`origin/HEAD`, then `main`)    | Mainline used for merged-branch detection           |
 | `bdBin`           | `bd`                                 | Beads binary name or path                           |
-| `staleClaimDays`  | `7`                                  | Idle age after which a claim is reported stale      |
+| `staleClaimDays`  | `7`                                  | Legacy idle-age argument kept for compatibility; the guard uses `idleHours` |
+| `idleHours`       | `48` (minimum 24)                    | Hours of no activity before a claim is releasable   |
+| `heartbeatWindowHours` | `1`                             | A `bd heartbeat` newer than this holds the claim    |
+| `excludeLabels`   | `["needs-human", "pinned"]`          | Case-insensitive substrings; matching labels hold a claim |
+| `allowlist`       | `[]`                                 | When non-empty, only these issue ids are eligible   |
+| `actor`           | `stale-claim-guard`                  | Actor stamped on each `bd unclaim`                  |
+| `bdTimeoutMs`     | `60000`                              | Per-`bd` command timeout in milliseconds            |
 | `staleTempHours`  | `24`                                 | Age after which matched temp debris is stale        |
 | `tempGlobs`       | `beads-bd-tests-*`, `swamp-pr-sweep-*`, `*.tmp`, `*.swp`, `*.orig`, `*.rej` | One-level globs matched under the temp roots |
 | `tempRoots`       | `[]` → `$TMPDIR` + `projectDir`      | Directories scanned for temp debris                 |
@@ -112,6 +122,45 @@ Global arguments (per model instance):
 | `includeTemp`     | `true`                               | Temp / process / disk checks                        |
 | `includeSiblingClones` | `true`                          | Scan directories beside the repo for flat clones    |
 | `siblingPattern`  | unset → `<repo>-*`                   | Glob for sibling clone directories                  |
+
+## Landing evidence
+
+The same extension ships a read-only landing observer,
+`@maphew/housekeeping/landing`, with a matching report. It observes explicit
+repositories and an explicit actor, never fetches remotes, and never mutates
+the observed datastores.
+
+```bash
+swamp behavior create @maphew/housekeeping/landing landing \
+  --global-arg actor=your-actor \
+  --global-arg 'repositories=[{"path":"/path/to/repo","beadsDir":"/path/to/repo/.beads","doltRemoteRef":"origin/main"}]'
+swamp model method run landing collect
+```
+
+Each check reports `clear`, `attention`, or `unknown` with evidence and
+limits. When the tracker metadata declares `dolt_mode: embedded`, or `bd sql`
+reports that embedded mode is unsupported, `doltTree` and `doltCommits`
+remain `unknown` with an explicit embedded-mode detail; they are never
+inferred as `clear` or `0`.
+
+Collection arguments:
+- `actor` (required): the explicit actor whose in-progress beads are observed.
+- `repositories` (required): explicit repositories with absolute `path`, plus
+  optional `beadsDir` and `doltRemoteRef`.
+- `timeoutMs` (optional, default `10000`, max `60000`): per-command probe
+  timeout in milliseconds.
+
+The `collect` method writes its snapshot to the `landing-current` data name.
+Read the matching report with:
+
+```bash
+swamp report get @maphew/housekeeping/landing --model landing --json
+```
+
+The report renders every repository's checks as a Markdown table and lists
+actor-owned beads after the table. If the execution has no valid pinned
+`landing-current` snapshot, the report returns `unknown` rather than inferring
+success from older data.
 
 ## Relationship to specialist extensions
 
@@ -163,7 +212,8 @@ Anything ambiguous goes into a tracker issue or a handoff — never the trash.
 ## Development
 
 ```bash
-~/.swamp/deno/deno check extensions/housekeeping/src/housekeeping.ts
+~/.swamp/deno/deno check extensions/housekeeping/src/*.ts
 ~/.swamp/deno/deno test --allow-read --allow-write --allow-run --allow-env \
-  extensions/housekeeping/src/housekeeping_test.ts
+  --allow-net extensions/housekeeping/src/
+swamp extension fmt extensions/housekeeping/manifest.yaml --json
 ```

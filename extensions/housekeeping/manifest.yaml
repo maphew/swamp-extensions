@@ -1,25 +1,29 @@
 manifestVersion: 1
 name: "@maphew/housekeeping"
-version: 2026.11.23.2
+version: "2026.12.30.1"
 description: >-
   Generic, portable housekeeping sweep for any checkout. A read-only audit of
   dirty trees, diverged or deleted branches, forgotten stashes, stale worktrees,
   flat sibling clones, temp debris, leftover processes, disk pressure, and stuck
-  tracker claims, plus
-  explicitly-gated cleanup methods that dry-run by default. Project-agnostic:
-  projectDir defaults to `.`, with .beads/ and .swamp/ awareness layered on when
-  present.
+  tracker claims, plus explicitly-gated cleanup methods that dry-run by default
+  and a strict stale-claim activity guard that releases claims only through
+  bd unclaim --if-assignee (never --force). Also provides a read-only landing
+  evidence model and report for explicit repositories and actors.
+  Project-agnostic: projectDir defaults to `.`, with .beads/ and .swamp/
+  awareness layered on when present.
 repository: "https://github.com/maphew/swamp-extensions.git"
 license: MIT
 paths:
   base: manifest
 models:
   - src/housekeeping.ts
+  - src/landing.ts
 workflows:
   - workflow-housekeeping.yaml
 vaults: []
 datastores: []
-reports: []
+reports:
+  - src/landing_report.ts
 additionalFiles:
   - README.md
   - LICENSE
