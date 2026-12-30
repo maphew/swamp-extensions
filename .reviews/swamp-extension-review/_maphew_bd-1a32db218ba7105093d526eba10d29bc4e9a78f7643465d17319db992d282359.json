@@ -1,0 +1,82 @@
+{
+  "extension": "@maphew/bd",
+  "version": "2026.12.30.1",
+  "reviewedAt": "2026-12-30T23:23:21Z",
+  "dimensions": [
+    {
+      "id": "credentials-secrets",
+      "verdict": "pass",
+      "note": "gitAudit spawns git and bd with clearEnv and a 12-variable allowlist (PATH, HOME, USER, LOGNAME, TMPDIR, TEMP, TMP, XDG_*, LANG) plus LC_ALL=C, so inherited GIT_*, BEADS_*, BD_* and config-injection variables (GIT_CONFIG_COUNT/KEY/VALUE) never reach the children; verified with real git 2.98 and bd 1.4.2. Raw subprocess stdout/stderr never enters the result or markdown (fixed reason strings only). bdConfig.entries[].value and doctorReport.raw carry .meta({sensitive:true}); fixtures use no real secrets."
+    },
+    {
+      "id": "logging-quality",
+      "verdict": "issue",
+      "note": "Low. New log lines have matching placeholder/prop pairs (Tracker/Git audit, Reclaimed {count}). Two silent paths remain in reclaimIssues: a reclaimed id whose bd show fails is skipped without a log (bd_project.ts:1619), and parseReclaimOutput failures throw without logger.error, so the UNKNOWN-count condition is visible only via the runtime failure report. No config values or note/comment text are logged."
+    },
+    {
+      "id": "error-handling",
+      "verdict": "pass",
+      "note": "gitAudit never throws and fails closed: probe errors, timeouts (SIGKILL plus aborted pipe reads), unparsable or partial tracker data and git warnings map to unknown/skipped with fixed reasons. Verified for missing origin/HEAD, ambiguous baseRef, a real shallow clone, a missing tracker, hostile env and HOME unset. reclaim throws on uninterpretable output and is never retried. Empty or whitespace-only note/comment text fails loudly. Residual: a timeout is indistinguishable from a discovery failure."
+    },
+    {
+      "id": "testing-completeness",
+      "verdict": "issue",
+      "note": "Low. 62/62 pass against real bd 1.4.2; deno check clean. New tests pin the status enum fix, GIT_DIR/GIT_WORK_TREE, gitAudit handles, strictness, timeout, worktree tracker, reclaim shapes and the note/comment canary. Gaps: the env test covers two variables only (GIT_COMMON_DIR, GIT_INDEX_FILE, GIT_OBJECT_DIRECTORY, GIT_CONFIG_* verified manually but untested); gitAudit is never run against real bd in tests; non-string reclaimed ids and done-category custom statuses are untested."
+    },
+    {
+      "id": "idempotency-resilience",
+      "verdict": "pass",
+      "note": "gitAudit is read-only and re-run safe: git-audit-current and git-audit-report-current are overwritten in place; with real git the fixture's status --porcelain, show-ref and HEAD were identical before and after, and bd ran with --readonly --sandbox --dolt-auto-commit off. reclaim is never retried after an unparseable payload (real-mutation fixture: one invocation). create dedup, CAS guards and append-only note/comment are unchanged."
+    },
+    {
+      "id": "api-contracts",
+      "verdict": "issue",
+      "note": "Low. CLI contracts verified on bd 1.4.2 and 1.3.1: note/comment take actor flags before -- with literal text; reclaim --json emits {count:0,reclaimed:[]} (1.4.2) and {count:0,reclaimed:null} (1.3.1) with non-empty entries as objects carrying id; gitAudit's bd where --json (path), bd list flags and all git invocations exist on both versions; --older-than defaults to 10m as documented. Gap: only the literal status closed is audited; a done-category custom status (status.custom shipped:done) is skipped, so its unlanded bd/<id> branch yields no finding and status complete (reproduced on bd 1.4.2). bd statuses --json exposes category; fix or document."
+    },
+    {
+      "id": "resource-management",
+      "verdict": "pass",
+      "note": "defaultProbe drains both pipes through abortable reads, SIGKILLs the child on timeout, clears the timer and awaits child status in finally; stdin is null so nothing blocks on a prompt. Each of the 2 bd and roughly 5+N git subprocesses is bounded by timeoutMs (default 10s, max 300s). No temp files or handles. Grandchildren are not killed (no process group), harmless for read-only git/bd."
+    },
+    {
+      "id": "published-surface-hygiene",
+      "verdict": "pass",
+      "note": "manifest, README, LICENSE, both published sources and SKILL.md contain no personal paths, IPs, tokens or account ids (only the MIT copyright line and the placeholder id bd-mhw-1, both pre-existing); tests use example.invalid and temp dirs. README and SKILL.md are not deno fmt-clean for markdown reflow (README already was not at HEAD); sources are fmt- and lint-clean; one require-await lint hit in the test file is pre-existing."
+    },
+    {
+      "id": "schema-strictness",
+      "verdict": "issue",
+      "note": "Low. Argument schemas are plain z.object (unknown keys stripped; gitAudit rejects timeoutMs 99/300001/1.5 and non-string baseRef) and AuditSchema uses strict enums and literals; the written audit round-trips through AuditSchema.parse. parseReclaimOutput rejects {}, message-only, non-integer/negative/string/null counts, null-without-count, count mismatches, string entries and id-less entries, but coerces non-string ids ({id:42} -> 42, {id:['a']} -> a, {id:true} -> true, {id:{}} -> [object Object]) instead of treating them as unclean."
+    },
+    {
+      "id": "lifetime-gc",
+      "verdict": "pass",
+      "note": "All nine resource specs and the file spec set lifetime 30d and garbageCollection (10, or 20 for gitAudit and gitAuditReport, matching agent-task's report file). gitAudit keeps one live instance per spec."
+    },
+    {
+      "id": "crud-completeness",
+      "verdict": "pass",
+      "note": "gitAudit is intentionally read-only evidence, like ready/query/graph; it adds no update or delete surface for a value derived from git and bd. Existing issue CRUD and the claim lifecycle are unchanged."
+    },
+    {
+      "id": "preflight-checks",
+      "verdict": "pass",
+      "note": "gitAudit validates GitAuditArgsSchema before spawning, discovers the repository and shared tracker before touching bd, verifies bd resolves the same tracker path via BEADS_DIR before enumerating, and refuses ambiguous or warning base/branch resolution (ambiguous ref and broken ref tested). It never fetches (GIT_NO_LAZY_FETCH=1, GIT_NO_REPLACE_OBJECTS=1, GIT_OPTIONAL_LOCKS=0). A missing tracker is skipped; missing origin/HEAD is unknown with a configure-baseRef hint. bd-usable is unchanged."
+    },
+    {
+      "id": "instance-names",
+      "verdict": "pass",
+      "note": "Every free-text instance (issue, epic, dep-graph, outcome, config) goes through resourceInstance/encodeInstancePart with all call sites awaited; fixed names are constants. Encoding is injective, never emits a separator, whitespace, NUL or trailing dot, falls back to sha-256 beyond 200 encoded chars, and hashes the key effective so it cannot shadow config-effective; normal ids are unchanged. Informational: a 64-char lowercase-hex value shares the digest namespace, and case-distinct names would meet on case-insensitive filesystems."
+    },
+    {
+      "id": "data-access",
+      "verdict": "pass",
+      "note": "No dataRepository access. gitAudit reads git and bd through CLIs only, using the probe cwd and explicit BEADS_DIR rather than cached state, and returns a resource handle plus a file handle. SKILL.md CEL examples use data.latest(...).attributes.<field>."
+    },
+    {
+      "id": "version-upgrades",
+      "verdict": "pass",
+      "note": "model.version, manifest.version and the new upgrades entry all read 2026.12.30.1; the entry accurately lists gitAudit, the bundled skill, instance-name encoding, reclaim strictness, note/comment literal handling and the sensitive fields. Identity upgradeAttributes is correct since no global argument changed. State in the push release notes: config and doctor now fail closed without a vault (myswamp's .swamp.yaml records no defaultVault), reclaim throws on uninterpretable output, and config-<key> names change for keys outside [A-Za-z0-9._-] or named effective. Landing: tracker_git_audit.ts, its test and .claude/ are still untracked in git."
+    }
+  ]
+}

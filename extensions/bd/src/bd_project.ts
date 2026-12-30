@@ -28,6 +28,7 @@
  *   - `count` count issues, optionally grouped by an attribute
  *   - `config` read bd configuration and its provenance
  *   - `doctor` capture bd doctor diagnostics (never repairs)
+ *   - `gitAudit` compare closed tracker records with local Git ancestry
  *
  * Failures throw with the bd exit code, stderr, and stdout so failed
  * method runs are diagnosable from reports and workflow logs.
@@ -36,6 +37,77 @@
  */
 
 import { z } from "npm:zod@4";
+import {
+  AuditSchema,
+  auditTrackerGit,
+  renderAudit,
+} from "./tracker_git_audit.ts";
+
+/**
+ * Percent-encode every byte outside [A-Za-z0-9._-] so the result is safe as a
+ * single filesystem path segment, and encode a trailing "." as %2E so no
+ * output ends in a dot. The mapping is injective: distinct inputs never
+ * produce the same output, so instance names built from it never collide.
+ * Backslash, slash, whitespace, dots-only traversal and non-ASCII input are
+ * all neutralized (input "../evil" becomes "..%2Fevil", which cannot escape a
+ * directory).
+ */
+export function encodeInstancePart(value: string): string {
+  const bytes = new TextEncoder().encode(value);
+  let out = "";
+  for (let i = 0; i < bytes.length; i++) {
+    const byte = bytes[i];
+    const ch = String.fromCharCode(byte);
+    const safe = (byte >= 0x41 && byte <= 0x5a) || // A-Z
+      (byte >= 0x61 && byte <= 0x7a) || // a-z
+      (byte >= 0x30 && byte <= 0x39) || // 0-9
+      (ch === "." && i !== bytes.length - 1) || ch === "_" || ch === "-";
+    out += safe ? ch : "%" + byte.toString(16).toUpperCase().padStart(2, "0");
+  }
+  return out;
+}
+
+/** Longest encoded segment written verbatim; beyond this the sha-256 of the
+ * raw value is used so the name stays well under filesystem limits. */
+const MAX_INSTANCE_PART = 200;
+
+async function sha256Hex(value: string): Promise<string> {
+  const digest = await crypto.subtle.digest(
+    "SHA-256",
+    new TextEncoder().encode(value),
+  );
+  return [...new Uint8Array(digest)].map((b) => b.toString(16).padStart(2, "0"))
+    .join("");
+}
+
+/**
+ * Build a collision-safe resource instance name for an arbitrary, untrusted
+ * value (a bd config key, issue id, graph root, ...). ASCII-safe input passes
+ * through unchanged; anything else is percent-encoded, and overly long input
+ * falls back to its SHA-256 hex digest. Never contains a path separator.
+ */
+export async function resourceInstance(
+  prefix: string,
+  value: string,
+): Promise<string> {
+  const encoded = encodeInstancePart(value);
+  if (encoded.length <= MAX_INSTANCE_PART) return `${prefix}-${encoded}`;
+  return `${prefix}-${await sha256Hex(value)}`;
+}
+
+/**
+ * Instance name for the resource persisting `bd config` output. The no-key
+ * read keeps the historical `config-effective`; a key that would encode to
+ * exactly "effective" is hashed instead so it cannot shadow it.
+ */
+export async function configResourceInstance(
+  key: string | undefined,
+): Promise<string> {
+  if (key === undefined) return "config-effective";
+  const encoded = encodeInstancePart(key);
+  if (encoded === "effective") return `config-${await sha256Hex(key)}`;
+  return resourceInstance("config", key);
+}
 
 // ---------- schemas ---------------------------------------------------------
 
@@ -381,7 +453,7 @@ const ConfigArgsSchema = z.object({
     "One config key to read (e.g. agent.profile); omit for every effective key with its source",
   ),
   revealSecrets: z.boolean().default(false).describe(
-    "Return credential-looking values in full. Off by default: keys such as github.token, linear.api_key, jira.api_token, ado.pat, and ai.api_key are stored and logged as [redacted]",
+    "Return credential-looking values in full. Off by default: keys such as github.token, linear.api_key, jira.api_token, ado.pat, and ai.api_key are stored and logged as [redacted]. Revealed values are persisted through the vault (sensitive field), never inline; a vault must be configured",
   ),
 });
 
@@ -389,6 +461,20 @@ const ConfigArgsSchema = z.object({
 const DoctorArgsSchema = z.object({
   check: z.string().optional().describe(
     "Run one specific check in detail (e.g. artifacts, conventions, pollution, validate)",
+  ),
+});
+
+/** Arguments for the `gitAudit` method. */
+const GitAuditArgsSchema = z.object({
+  repoDir: z.string().optional().describe(
+    "Git repository directory to audit; defaults to the bdDir global argument",
+  ),
+  baseRef: z.string().default("").describe(
+    "Explicit local ref; empty resolves origin/HEAD. Never fetches.",
+  ),
+  gitBin: z.string().default("git").describe("Path to the git CLI"),
+  timeoutMs: z.number().int().min(100).max(300_000).default(10_000).describe(
+    "Per-subprocess timeout in milliseconds",
   ),
 });
 
@@ -440,8 +526,8 @@ const BdConfigSchema = z.object({
   ),
   entries: z.array(z.object({
     key: z.string(),
-    value: z.unknown().describe(
-      "The value, or [redacted] for a credential-looking key unless revealSecrets was set",
+    value: z.unknown().meta({ sensitive: true }).describe(
+      "The value, or [redacted] for a credential-looking key unless revealSecrets was set. Sensitive: stored in the vault and replaced with a vault reference",
     ),
     source: z.string().nullable().describe(
       "Where the value comes from (default, database, git, file, ...)",
@@ -460,8 +546,8 @@ const DoctorReportSchema = z.object({
   ),
   mode: z.string().nullable(),
   error: z.string().nullable(),
-  raw: z.record(z.string(), z.unknown()).describe(
-    "The doctor JSON verbatim; never inferred from the exit code",
+  raw: z.record(z.string(), z.unknown()).meta({ sensitive: true }).describe(
+    "The doctor JSON verbatim; never inferred from the exit code. Sensitive: stored in the vault and replaced with a vault reference",
   ),
   generatedAt: z.string(),
 });
@@ -582,6 +668,8 @@ type CountArgs = z.infer<typeof CountArgsSchema>;
 type ConfigArgs = z.infer<typeof ConfigArgsSchema>;
 /** Validated `doctor` arguments. */
 type DoctorArgs = z.infer<typeof DoctorArgsSchema>;
+/** Validated `gitAudit` arguments. */
+type GitAuditArgs = z.infer<typeof GitAuditArgsSchema>;
 
 // ---------- helpers ---------------------------------------------------------
 
@@ -639,6 +727,81 @@ async function runBdStrict(
     throw bdError(method, result);
   }
   return { stdout: result.stdout, stderr: result.stderr };
+}
+
+/**
+ * Parse `bd reclaim --json` stdout into the list of reclaimed issue ids.
+ *
+ * `bd reclaim` mutates leases before it prints anything, so an unparseable
+ * or contradictory payload cannot be reported as "0 reclaimed": the caller
+ * would act on a false count. bd 1.4.2 emits `reclaimed: []` for an empty
+ * result; earlier versions emit `{"count": 0, "reclaimed": null}`. Anything
+ * else that does not yield a clean id list is treated as unknown, not empty,
+ * and throws.
+ */
+export function parseReclaimOutput(stdout: string): string[] {
+  const snippet = stdout.trim().slice(0, 200);
+  const uncertain = (why: string): Error =>
+    new Error(
+      `bd reclaim exited 0 but its output could not be interpreted (${why}). ` +
+        `Issues may already have been reclaimed; the reclaimed count is UNKNOWN, not zero. ` +
+        `Re-inspect with 'bd list --json' / 'bd show <id>' before retrying. ` +
+        `Raw output (truncated): ${snippet === "" ? "<empty>" : snippet}`,
+    );
+
+  if (stdout.trim() === "") throw uncertain("empty stdout");
+
+  let data: unknown;
+  try {
+    data = JSON.parse(stdout);
+  } catch {
+    throw uncertain("stdout is not JSON");
+  }
+  if (data === null || typeof data !== "object" || Array.isArray(data)) {
+    throw uncertain("stdout JSON is not an object");
+  }
+  const record = data as { reclaimed?: unknown; count?: unknown };
+  const rawCount = record.count;
+  const validCount = typeof rawCount === "number" &&
+    Number.isFinite(rawCount) && Number.isInteger(rawCount) && rawCount >= 0;
+  if (rawCount !== undefined && !validCount) {
+    throw uncertain(
+      `count is not a non-negative integer: ${JSON.stringify(rawCount)}`,
+    );
+  }
+  const count = validCount ? rawCount as number : undefined;
+
+  if (record.reclaimed === undefined) {
+    throw uncertain("reclaimed field is missing");
+  }
+  if (record.reclaimed === null) {
+    if (count !== 0) {
+      throw uncertain(
+        `reclaimed is null but count is ${
+          count === undefined ? "missing" : count
+        }`,
+      );
+    }
+    return [];
+  }
+  if (!Array.isArray(record.reclaimed)) {
+    throw uncertain("reclaimed is not an array");
+  }
+  const ids: string[] = [];
+  for (const entry of record.reclaimed) {
+    const id = entry && typeof entry === "object"
+      ? (entry as { id?: unknown }).id
+      : undefined;
+    const idStr = typeof id === "string" ? id.trim() : String(id ?? "").trim();
+    if (idStr === "") throw uncertain("a reclaimed entry has no id");
+    ids.push(idStr);
+  }
+  if (count !== undefined && count !== ids.length) {
+    throw uncertain(
+      `count is ${count} but ${ids.length} reclaimed ids were listed`,
+    );
+  }
+  return ids;
 }
 
 /** Coerce a bd JSON value to a string, preserving genuine absence. */
@@ -747,10 +910,15 @@ function effectiveActor(cfg: GlobalArgs): string | undefined {
   return fromEnv || undefined;
 }
 
+/** Actor flags for a mutating bd invocation. */
+function actorFlags(cfg: GlobalArgs): string[] {
+  const actor = effectiveActor(cfg);
+  return actor ? ["--actor", actor] : [];
+}
+
 /** Append the effective --actor to a mutating bd invocation. */
 function withActor(cfg: GlobalArgs, args: string[]): string[] {
-  const actor = effectiveActor(cfg);
-  return actor ? [...args, "--actor", actor] : args;
+  return [...args, ...actorFlags(cfg)];
 }
 
 /** How the actor is reported in logs. */
@@ -805,7 +973,7 @@ async function writePreconditionOutcome(
     "precondition failed").split("\n")[0];
   const handle = await ctx.writeResource(
     "outcome",
-    `outcome-${method}-${id}`,
+    await resourceInstance("outcome", `${method}-${id}`),
     {
       outcome: "precondition_failed",
       method,
@@ -859,6 +1027,10 @@ interface MethodCtx {
     instance: string,
     data: unknown,
   ) => Promise<{ name: string }>;
+  createFileWriter: (
+    spec: string,
+    instance: string,
+  ) => { writeText: (text: string) => Promise<{ name: string }> };
   logger: {
     info: (msg: string, props?: Record<string, unknown>) => void;
     error: (msg: string, props?: Record<string, unknown>) => void;
@@ -900,7 +1072,11 @@ async function listIssues(
   const handles: Array<{ name: string }> = [];
   for (const issue of issues) {
     handles.push(
-      await ctx.writeResource("issue", `issue-${issue.id}`, issue),
+      await ctx.writeResource(
+        "issue",
+        await resourceInstance("issue", issue.id),
+        issue,
+      ),
     );
   }
 
@@ -961,7 +1137,11 @@ async function readyIssues(
   const handles: Array<{ name: string }> = [];
   for (const issue of issues) {
     handles.push(
-      await ctx.writeResource("issue", `issue-${issue.id}`, issue),
+      await ctx.writeResource(
+        "issue",
+        await resourceInstance("issue", issue.id),
+        issue,
+      ),
     );
   }
 
@@ -1014,7 +1194,11 @@ async function queryIssues(
   const handles: Array<{ name: string }> = [];
   for (const issue of issues) {
     handles.push(
-      await ctx.writeResource("issue", `issue-${issue.id}`, issue),
+      await ctx.writeResource(
+        "issue",
+        await resourceInstance("issue", issue.id),
+        issue,
+      ),
     );
   }
 
@@ -1038,7 +1222,11 @@ async function showIssue(
 
   const issue = await fetchIssue(cfg, parsed.id, ctx);
 
-  const handle = await ctx.writeResource("issue", `issue-${issue.id}`, issue);
+  const handle = await ctx.writeResource(
+    "issue",
+    await resourceInstance("issue", issue.id),
+    issue,
+  );
   ctx.logger.info("Show bd issue {id}", { id: issue.id });
   return { dataHandles: [handle] };
 }
@@ -1107,7 +1295,7 @@ async function createIssue(
       );
       const handle = await ctx.writeResource(
         "issue",
-        `issue-${existing.id}`,
+        await resourceInstance("issue", existing.id),
         existing,
       );
       return { dataHandles: [handle] };
@@ -1146,7 +1334,11 @@ async function createIssue(
     issueType: parsed.type,
   });
 
-  const handle = await ctx.writeResource("issue", `issue-${issue.id}`, issue);
+  const handle = await ctx.writeResource(
+    "issue",
+    await resourceInstance("issue", issue.id),
+    issue,
+  );
   ctx.logger.info("Created bd issue {id} as {actor}", {
     id: issue.id,
     actor: actorLabel(cfg),
@@ -1215,7 +1407,11 @@ async function updateIssue(
   }
 
   const issue = await fetchIssue(cfg, parsed.id, ctx);
-  const handle = await ctx.writeResource("issue", `issue-${issue.id}`, issue);
+  const handle = await ctx.writeResource(
+    "issue",
+    await resourceInstance("issue", issue.id),
+    issue,
+  );
   ctx.logger.info("Updated bd issue {id} as {actor}", {
     id: issue.id,
     actor: actorLabel(cfg),
@@ -1246,7 +1442,7 @@ async function closeIssue(
   const issue = await fetchIssue(cfg, parsed.id, ctx);
   const handle = await ctx.writeResource(
     "issue",
-    `issue-${issue.id}`,
+    await resourceInstance("issue", issue.id),
     issue,
   );
 
@@ -1289,7 +1485,7 @@ async function depManage(
       handles.push(
         await ctx.writeResource(
           "issue",
-          `issue-${id}`,
+          await resourceInstance("issue", id),
           normalizeIssue(raw, cfg, {
             status: "open",
             issueType: cfg.defaultType,
@@ -1324,8 +1520,16 @@ async function depManage(
   const issue = await fetchIssue(cfg, parsed.issueId, ctx);
   const dependsOn = await fetchIssue(cfg, parsed.dependsOnId as string, ctx);
   const handles = [
-    await ctx.writeResource("issue", `issue-${issue.id}`, issue),
-    await ctx.writeResource("issue", `issue-${dependsOn.id}`, dependsOn),
+    await ctx.writeResource(
+      "issue",
+      await resourceInstance("issue", issue.id),
+      issue,
+    ),
+    await ctx.writeResource(
+      "issue",
+      await resourceInstance("issue", dependsOn.id),
+      dependsOn,
+    ),
   ];
   ctx.logger.info(
     "{action} dependency: {issueId} on {dependsOnId}",
@@ -1361,7 +1565,13 @@ async function reopenIssues(
   const handles: Array<{ name: string }> = [];
   for (const id of parsed.ids) {
     const issue = await fetchIssue(cfg, id, ctx);
-    handles.push(await ctx.writeResource("issue", `issue-${issue.id}`, issue));
+    handles.push(
+      await ctx.writeResource(
+        "issue",
+        await resourceInstance("issue", issue.id),
+        issue,
+      ),
+    );
   }
 
   ctx.logger.info("Reopened {count} bd issues as {actor}", {
@@ -1390,24 +1600,21 @@ async function reclaimIssues(
     ctx.logger,
   );
 
-  let reclaimed: string[] = [];
-  try {
-    const data = JSON.parse(stdout) as {
-      reclaimed?: Array<{ id?: unknown }>;
-    };
-    reclaimed = (Array.isArray(data?.reclaimed) ? data.reclaimed : [])
-      .map((entry) => String(entry.id ?? ""))
-      .filter((id) => id !== "");
-  } catch {
-    // nothing stale was reclaimable; treat as empty
-  }
+  // bd reclaim mutates before it prints; an unreadable payload means the
+  // outcome is unknown, not "nothing reclaimed". Fail loudly instead of
+  // reporting a false zero.
+  const reclaimed = parseReclaimOutput(stdout);
 
   const handles: Array<{ name: string }> = [];
   for (const id of reclaimed) {
     try {
       const issue = await fetchIssue(cfg, id, ctx);
       handles.push(
-        await ctx.writeResource("issue", `issue-${issue.id}`, issue),
+        await ctx.writeResource(
+          "issue",
+          await resourceInstance("issue", issue.id),
+          issue,
+        ),
       );
     } catch {
       // the reclaimed issue vanished since reclaim ran; skip it
@@ -1638,7 +1845,7 @@ async function showGraph(
   };
   const handle = await ctx.writeResource(
     "dependencyGraph",
-    `dep-graph-${parsed.rootId ?? "all"}`,
+    await resourceInstance("dep-graph", parsed.rootId ?? "all"),
     graph,
   );
   ctx.logger.info(
@@ -1657,20 +1864,27 @@ async function noteIssue(
   const cfg = GlobalArgsSchema.parse(ctx.globalArgs);
   const parsed = NoteArgsSchema.parse(args);
 
-  const bdArgs = ["note", parsed.id];
-  if (parsed.text !== undefined) bdArgs.push(parsed.text);
-  else bdArgs.push("--file", parsed.file as string);
+  // Literal text goes after `--` with actor flags before it, so flag-shaped
+  // text ("- item", "--help", "--file=...") is stored verbatim, never parsed
+  // as a bd flag. Explicit file mode keeps its own flag.
+  const bdArgs = parsed.text !== undefined
+    ? ["note", parsed.id, ...actorFlags(cfg), "--", parsed.text]
+    : withActor(cfg, ["note", parsed.id, "--file", parsed.file as string]);
 
   await runBdStrict(
     "note",
     cfg.bdCommand,
-    withActor(cfg, bdArgs),
+    bdArgs,
     cfg.bdDir,
     ctx.logger,
   );
 
   const issue = await fetchIssue(cfg, parsed.id, ctx);
-  const handle = await ctx.writeResource("issue", `issue-${issue.id}`, issue);
+  const handle = await ctx.writeResource(
+    "issue",
+    await resourceInstance("issue", issue.id),
+    issue,
+  );
   ctx.logger.info("Appended a note to bd issue {id} as {actor}", {
     id: issue.id,
     actor: actorLabel(cfg),
@@ -1685,20 +1899,26 @@ async function commentIssue(
   const cfg = GlobalArgsSchema.parse(ctx.globalArgs);
   const parsed = CommentArgsSchema.parse(args);
 
-  const bdArgs = ["comment", parsed.id];
-  if (parsed.text !== undefined) bdArgs.push(parsed.text);
-  else bdArgs.push("--file", parsed.file as string);
+  // Same literal-argument contract as note: actor flags before `--`, then
+  // the raw text as a single positional argument.
+  const bdArgs = parsed.text !== undefined
+    ? ["comment", parsed.id, ...actorFlags(cfg), "--", parsed.text]
+    : withActor(cfg, ["comment", parsed.id, "--file", parsed.file as string]);
 
   await runBdStrict(
     "comment",
     cfg.bdCommand,
-    withActor(cfg, bdArgs),
+    bdArgs,
     cfg.bdDir,
     ctx.logger,
   );
 
   const issue = await fetchIssue(cfg, parsed.id, ctx);
-  const handle = await ctx.writeResource("issue", `issue-${issue.id}`, issue);
+  const handle = await ctx.writeResource(
+    "issue",
+    await resourceInstance("issue", issue.id),
+    issue,
+  );
   ctx.logger.info("Appended a comment to bd issue {id} as {actor}", {
     id: issue.id,
     actor: actorLabel(cfg),
@@ -1728,7 +1948,11 @@ async function heartbeatIssues(
     );
     const issue = await fetchIssue(cfg, id, ctx);
     handles.push(
-      await ctx.writeResource("issue", `issue-${issue.id}`, issue),
+      await ctx.writeResource(
+        "issue",
+        await resourceInstance("issue", issue.id),
+        issue,
+      ),
     );
   }
 
@@ -1788,7 +2012,11 @@ async function unclaimIssues(
 
     const issue = await fetchIssue(cfg, id, ctx);
     handles.push(
-      await ctx.writeResource("issue", `issue-${issue.id}`, issue),
+      await ctx.writeResource(
+        "issue",
+        await resourceInstance("issue", issue.id),
+        issue,
+      ),
     );
   }
 
@@ -1825,7 +2053,11 @@ async function childrenIssues(
     });
     if (!issue.id) continue;
     handles.push(
-      await ctx.writeResource("issue", `issue-${issue.id}`, issue),
+      await ctx.writeResource(
+        "issue",
+        await resourceInstance("issue", issue.id),
+        issue,
+      ),
     );
   }
 
@@ -1868,14 +2100,18 @@ async function epicStatuses(
     if (!id) continue;
     if (parsed.epicId !== undefined && id !== parsed.epicId) continue;
     handles.push(
-      await ctx.writeResource("epicStatus", `epic-${id}`, {
-        epicId: id,
-        title: String(epic.title ?? ""),
-        status: String(epic.status ?? ""),
-        totalChildren: Number(entry.total_children ?? 0),
-        closedChildren: Number(entry.closed_children ?? 0),
-        eligibleForClose: entry.eligible_for_close === true,
-      }),
+      await ctx.writeResource(
+        "epicStatus",
+        await resourceInstance("epic", id),
+        {
+          epicId: id,
+          title: String(epic.title ?? ""),
+          status: String(epic.status ?? ""),
+          totalChildren: Number(entry.total_children ?? 0),
+          closedChildren: Number(entry.closed_children ?? 0),
+          eligibleForClose: entry.eligible_for_close === true,
+        },
+      ),
     );
   }
 
@@ -2035,7 +2271,7 @@ async function readConfig(
 
   const handle = await ctx.writeResource(
     "bdConfig",
-    `config-${parsed.key ?? "effective"}`,
+    await configResourceInstance(parsed.key),
     {
       key: parsed.key ?? null,
       entries,
@@ -2117,10 +2353,45 @@ async function doctorReport(
   return { dataHandles: [handle] };
 }
 
+async function runGitAudit(
+  args: Record<string, unknown>,
+  ctx: MethodCtx,
+): Promise<{ dataHandles: Array<{ name: string }> }> {
+  const cfg = GlobalArgsSchema.parse(ctx.globalArgs);
+  const parsed = GitAuditArgsSchema.parse(args);
+
+  const audit = await auditTrackerGit({
+    repoDir: parsed.repoDir ?? cfg.bdDir,
+    baseRef: parsed.baseRef,
+    gitBin: parsed.gitBin,
+    bdBin: cfg.bdCommand,
+    timeoutMs: parsed.timeoutMs,
+  });
+  const resourceHandle = await ctx.writeResource(
+    "gitAudit",
+    "git-audit-current",
+    audit,
+  );
+  const reportHandle = await ctx.createFileWriter(
+    "gitAuditReport",
+    "git-audit-report-current",
+  ).writeText(renderAudit(audit));
+
+  ctx.logger.info(
+    "Tracker/Git audit: {status} ({findings} findings, {issues} tracker records)",
+    {
+      status: audit.status,
+      findings: audit.findings.length,
+      issues: audit.issuesRead,
+    },
+  );
+  return { dataHandles: [resourceHandle, reportHandle] };
+}
+
 /** Swamp model definition for the beads issue tracker bridge. */
 export const model = {
   type: "@maphew/bd",
-  version: "2026.11.05.1",
+  version: "2026.12.30.1",
   globalArguments: GlobalArgsSchema,
   checks: {
     "bd-usable": {
@@ -2193,6 +2464,15 @@ export const model = {
         "ready gained exclude/label/parent/priority/unassigned filters; new note, comment, children, epicStatus, count, config, and doctor methods",
       upgradeAttributes: (old: Record<string, unknown>) => old,
     },
+    {
+      toVersion: "2026.12.30.1",
+      description:
+        "Add gitAudit method, gitAudit resource, and gitAuditReport markdown file; bundle bd-swamp-integration skill; " +
+        "encode free-text resource instance names; fail reclaim on unparseable output instead of reporting a false zero; " +
+        "pass note/comment text after -- with actor flags before it so flag-shaped text stays literal; " +
+        "mark bdConfig entries[].value and doctorReport.raw as sensitive fields (vault-persisted)",
+      upgradeAttributes: (old: Record<string, unknown>) => old,
+    },
   ],
   resources: {
     issue: {
@@ -2248,6 +2528,22 @@ export const model = {
       schema: DoctorReportSchema,
       lifetime: "30d" as const,
       garbageCollection: 10,
+    },
+    gitAudit: {
+      description:
+        "Read-only tracker versus local Git ancestry evidence: closed beads whose bd/<id> branches are not ancestors of the observed base",
+      schema: AuditSchema,
+      lifetime: "30d" as const,
+      garbageCollection: 20,
+    },
+  },
+  files: {
+    gitAuditReport: {
+      description:
+        "Read-only tracker / Git audit rendered as Markdown, with uncertainty notes and per-branch ancestry findings",
+      contentType: "text/markdown",
+      lifetime: "30d" as const,
+      garbageCollection: 20,
     },
   },
   methods: {
@@ -2432,6 +2728,15 @@ export const model = {
         args: Record<string, unknown>,
         ctx: Parameters<typeof doctorReport>[1],
       ) => doctorReport(args, ctx),
+    },
+    gitAudit: {
+      description:
+        "Compare closed beads with local bd/<id> Git branches against a base commit (read-only; never fetches)",
+      arguments: GitAuditArgsSchema,
+      execute: (
+        args: Record<string, unknown>,
+        ctx: Parameters<typeof runGitAudit>[1],
+      ) => runGitAudit(args, ctx),
     },
   },
 };

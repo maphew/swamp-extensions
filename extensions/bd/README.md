@@ -44,6 +44,7 @@ swamp model create @maphew/bd my-tracker
 | `count`  | Count issues, optionally grouped by status/priority/type/...   |
 | `config` | Read bd configuration and where each value comes from          |
 | `doctor` | Capture bd doctor diagnostics (read-only; never repairs)        |
+| `gitAudit` | Compare closed beads with local `bd/<id>` Git branches against a base commit (read-only; never fetches) |
 
 ```bash
 # What can I work on right now?
@@ -103,6 +104,10 @@ swamp model method run @maphew/bd prime my-tracker --json
 # Persist only persistent memories, capped
 swamp model method run @maphew/bd prime my-tracker \
   --input '{"memories":"only","maxMemories":20}'
+
+# Tracker versus Git ancestry audit (read-only, local refs only)
+swamp model method run @maphew/bd gitAudit my-tracker \
+  --input '{"repoDir":".","baseRef":"refs/remotes/origin/main"}'
 ```
 
 Results are split by kind, so each is queryable with `swamp data query` and
@@ -119,11 +124,48 @@ referenceable from CEL expressions:
   `type`, meaning from depends on to), and `layers` in execution order from
   bd's own layout (null in all-open mode, where no root anchors the layering).
 - `primeContext` — the `bd prime` text and parsed `agent.profile`.
+- `gitAudit`: structured tracker-versus-Git evidence (`status`, `baseRef`,
+  `baseSha`, `trackerPath`, `shallow`, `issuesRead`, `branchesRead`,
+  `findings`, `unknown`). Its Markdown rendering is persisted as the
+  `gitAuditReport` file (`text/markdown`, instance
+  `git-audit-report-current`).
 
 `reclaim` maps to `bd reclaim --json`: `maxAge` is the grace window past lease
 expiry (bd's default is 10m) and `ids` narrows to specific issues. Issues that
 were actually reverted come back as issue resources with fresh fields, so a
 nightly workflow can reclaim stale work and reassign it to the ready pool.
+`bd reclaim` mutates leases before it prints, so an unreadable or contradictory
+output throws an error whose message says the reclaimed count is UNKNOWN (and
+that issues may already have been reclaimed) instead of reporting a false zero.
+The model never re-runs reclaim to recover from that error and writes no issue
+resources from an uninterpretable payload.
+
+`gitAudit` answers whether closed beads have local `bd/<id>` branches that are
+not ancestors of the base commit. It is read-only: it never fetches, never
+writes tracker records, and passes Git environment guards so the source
+checkout is left unchanged. With an empty `baseRef` it resolves
+`refs/remotes/origin/HEAD`; there is no network freshness check, only local
+refs. Shallow history, unresolved bases, malformed branch listings, and
+unreadable tracker data are reported as `unknown` or `skipped` with fixed
+diagnostic reasons (raw subprocess output is never persisted). Non-ancestry
+means commit reachability only, so squash or cherry-pick landings still need
+human review.
+
+Resource instance names derived from free text (config keys, issue ids, epic
+ids, dependency graph roots, outcome ids) are percent-encoded outside
+`[A-Za-z0-9._-]`, with an overlong value falling back to a SHA-256 digest.
+Normal ids are unchanged, while keys such as `a b/c` or `../evil` persist under
+filesystem-safe names. A config key literally named `effective` is hashed so
+it cannot shadow the no-key `config-effective` resource.
+
+`note` and `comment` pass literal text after `--` with actor flags before it,
+so flag-shaped text such as `- item`, `--help`, or `--file=/etc/hostname` is
+stored verbatim and never parsed as a bd CLI flag. Explicit `file` mode keeps
+using `--file`.
+
+The package also bundles the `bd-swamp-integration` skill, which documents the
+`swamp behavior run` invocation spelling, all 22 methods, resource and file
+specs, CEL `.attributes.<field>` access, and the claim and audit workflows.
 
 `prime` writes a single `primeContext` resource instead of issue resources: the
 `bd prime` workflow text (the same session-close protocol and git-authority
@@ -216,7 +258,12 @@ which is how a health check can tell whether `agent.profile` is explicit or
 inherited. Credential-looking keys (`*.token`, `*.api_key`, `ado.pat`,
 `*.password`, ...) are stored and logged as `[redacted]`; pass
 `revealSecrets: true` only when the caller genuinely needs the value, and note
-that the model still never logs it. `doctor` captures the `bd doctor --json` report verbatim, including
+that the model still never logs it. Persisted values are marked as sensitive
+fields (`entries[].value`), so swamp stores them in a vault and writes a vault
+reference instead of plaintext; the same applies to the doctor report's raw
+payload. A vault must be configured or the write fails closed.
+
+`doctor` captures the `bd doctor --json` report verbatim, including
 `unsupported: true` when the storage mode cannot run doctor (embedded mode
 does this with exit 0). The extension never infers health from doctor's exit
 code, and it never repairs anything: instruction-file repair stays in the
@@ -231,12 +278,13 @@ instead of as opaque throws.
 
 ## Subprocess usage (expected warning)
 
-This extension shells out to `bd` via `Deno.Command()`. On pull, the registry
+This extension shells out to `bd` via `Deno.Command()`, and `gitAudit` also
+probes `git` and `bd` in read-only mode. On pull, the registry
 flags subprocess-spawning extensions with a safety warning. That is expected
 here: the entire purpose of this model is to drive the local `bd` CLI, and it
-runs commands only in the configured `bdDir` with user-supplied arguments.
-The `bdCommand` global arg exists so the binary path can be overridden without
-editing the source.
+runs commands only in the configured directory with fixed or validated argument
+arrays (no shell). The `bdCommand` global arg exists so the binary path can be
+overridden without editing the source.
 
 ## License
 

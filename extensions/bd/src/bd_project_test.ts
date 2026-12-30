@@ -14,7 +14,15 @@ import {
   assertStringIncludes,
   assertThrows,
 } from "jsr:@std/assert@1";
-import { isSecretConfigKey, model, normalizeIssue } from "./bd_project.ts";
+import {
+  configResourceInstance,
+  encodeInstancePart,
+  isSecretConfigKey,
+  model,
+  normalizeIssue,
+  parseReclaimOutput,
+  resourceInstance,
+} from "./bd_project.ts";
 
 type Issue = Record<string, unknown>;
 
@@ -1327,6 +1335,296 @@ Deno.test("@maphew/bd multi-id unclaim mixes released issues and outcomes", asyn
     bob.written.clear();
     await runMethod("show", { id: theirs }, bob);
     assertEquals([...bob.written.values()][0].assignee, "bob");
+  } finally {
+    await Deno.remove(dir, { recursive: true });
+  }
+});
+
+Deno.test("encodeInstancePart percent-encodes unsafe bytes and is injective", () => {
+  assertEquals(encodeInstancePart("agent.profile"), "agent.profile");
+  assertEquals(encodeInstancePart("a b/c"), "a%20b%2Fc");
+  assertEquals(encodeInstancePart("../evil"), "..%2Fevil");
+  assertEquals(encodeInstancePart("a\\b"), "a%5Cb");
+  assertEquals(encodeInstancePart("100%"), "100%25");
+  assertEquals(encodeInstancePart("\u00e9"), "%C3%A9");
+  assertEquals(encodeInstancePart(""), "");
+  assertEquals(encodeInstancePart("."), "%2E");
+  assertEquals(encodeInstancePart(".."), ".%2E");
+  assertEquals(encodeInstancePart("foo."), "foo%2E");
+  // Distinct inputs never encode to the same string.
+  const samples = [
+    "a b",
+    "a%20b",
+    "a/b",
+    "../evil",
+    "..%2Fevil",
+    "%41",
+    "A",
+    ".",
+    "..",
+    "foo.",
+    "foo",
+  ];
+  const encoded = samples.map(encodeInstancePart);
+  assertEquals(new Set(encoded).size, samples.length);
+  for (const e of encoded) {
+    assert(!/[/\\\s]/.test(e), `unsafe encoded segment: ${e}`);
+    assert(!e.endsWith("."), `segment ends in a dot: ${e}`);
+  }
+});
+
+Deno.test("resourceInstance keeps safe names, encodes hostile ones, bounds length", async () => {
+  assertEquals(
+    await resourceInstance("issue", "abc-123_x.Y"),
+    "issue-abc-123_x.Y",
+  );
+  assertEquals(
+    await resourceInstance("dep-graph", "../a b"),
+    "dep-graph-..%2Fa%20b",
+  );
+  const long = "é".repeat(200); // 400 bytes -> must fall back to the digest
+  const named = await resourceInstance("config", long);
+  assert(/^config-[0-9a-f]{64}$/.test(named), named);
+  assert(!/[/\\\s]/.test(named));
+});
+
+Deno.test("configResourceInstance keeps stable names and never collides with the default", async () => {
+  assertEquals(await configResourceInstance(undefined), "config-effective");
+  assertEquals(
+    await configResourceInstance("agent.profile"),
+    "config-agent.profile",
+  );
+  // a key that encodes exactly to "effective" must not shadow the no-key resource
+  const clash = await configResourceInstance("effective");
+  assert(/^config-[0-9a-f]{64}$/.test(clash), clash);
+  assert(clash !== "config-effective");
+});
+
+Deno.test("@maphew/bd config stores hostile keys under filesystem-safe instance names", async () => {
+  const dir = await makeProject();
+  try {
+    const ctx = makeCtx(dir);
+    const keys = ["a b/c", "../evil", "a\\b", "100%", "effective", "\u00e9"];
+    for (const key of keys) {
+      await runMethod("config", { key }, ctx);
+    }
+    for (const name of ctx.written.keys()) {
+      assert(!/[/\\\s]/.test(name), `unsafe instance name: ${name}`);
+    }
+    assert(ctx.written.has("config-a%20b%2Fc"));
+    assert(ctx.written.has("config-..%2Fevil"));
+    assert(ctx.written.has("config-a%5Cb"));
+    assert(ctx.written.has("config-100%25"));
+    assert(ctx.written.has("config-%C3%A9"));
+    assert(!ctx.written.has("config-effective"));
+    assert(
+      [...ctx.written.keys()].some((n) => /^config-[0-9a-f]{64}$/.test(n)),
+    );
+
+    // the no-key read still lands on the historical name
+    await runMethod("config", {}, ctx);
+    assert(ctx.written.has("config-effective"));
+
+    // the read-back value for the hostile key is intact, not renamed
+    const entry = (ctx.written.get("config-a%20b%2Fc")!.entries as Array<
+      Record<string, unknown>
+    >)[0];
+    assertEquals(entry.key, "a b/c");
+  } finally {
+    await Deno.remove(dir, { recursive: true });
+  }
+});
+
+Deno.test("parseReclaimOutput accepts bd's documented empty shape", () => {
+  assertEquals(
+    parseReclaimOutput(
+      '{"count":0,"reclaimed":null,"schema_version":1,"scoped":false}',
+    ),
+    [],
+  );
+  assertEquals(
+    parseReclaimOutput('{"count":0,"reclaimed":[]}'),
+    [],
+  );
+  assertEquals(
+    parseReclaimOutput('{"count":0,"reclaimed":null}'),
+    [],
+  );
+  assertEquals(
+    parseReclaimOutput('{"reclaimed":[]}'),
+    [],
+  );
+  assertEquals(
+    parseReclaimOutput('{"reclaimed":[{"id":"a-1"},{"id":" b-2 "}],"count":2}'),
+    ["a-1", "b-2"],
+  );
+});
+
+Deno.test("parseReclaimOutput throws instead of reporting a false zero", () => {
+  for (
+    const bad of [
+      "",
+      "   ",
+      "not json{{{",
+      "[1,2]",
+      '"just a string"',
+      "{}",
+      '{"message":"ok"}',
+      '{"count":"2","reclaimed":null}',
+      '{"count":-1,"reclaimed":null}',
+      '{"count":1.5,"reclaimed":null}',
+      '{"count":2,"reclaimed":null}',
+      '{"reclaimed":null}',
+      '{"count":2,"reclaimed":[{"id":"only-one"}]}',
+      '{"reclaimed":[{"noid":true}]}',
+      '{"reclaimed":"nope"}',
+    ]
+  ) {
+    let caught: unknown;
+    try {
+      parseReclaimOutput(bad);
+    } catch (err) {
+      caught = err;
+    }
+    assert(
+      caught instanceof Error,
+      `expected throw for ${JSON.stringify(bad)}`,
+    );
+    assertStringIncludes((caught as Error).message, "UNKNOWN");
+  }
+});
+
+Deno.test("@maphew/bd reclaim fails loudly when bd mutates but prints garbage", async () => {
+  // Isolated mutation fixture: a fake bd whose `reclaim` performs the
+  // mutation (appends to a state file) and then exits 0 with unparseable
+  // stdout. The model must surface uncertainty, never a false 0, and must
+  // not retry the mutation.
+  const dir = await Deno.makeTempDir({ prefix: "bd_reclaim_fixture_" });
+  try {
+    const stateFile = `${dir}/reclaim-mutations`;
+    const fakeBd = `${dir}/fake-bd`;
+    await Deno.writeTextFile(
+      fakeBd,
+      [
+        "#!/bin/sh",
+        'if [ "$1" = "reclaim" ]; then',
+        `  echo mutated >> "${stateFile}"`,
+        "  printf 'not json{{{'",
+        "  exit 0",
+        "fi",
+        'echo "unexpected args: $*" >&2',
+        "exit 1",
+        "",
+      ].join("\n"),
+    );
+    await Deno.chmod(fakeBd, 0o755);
+
+    const ctx = makeCtx(dir);
+    ctx.globalArgs = { ...ctx.globalArgs, bdCommand: fakeBd };
+
+    let caught: unknown;
+    try {
+      await runMethod("reclaim", {}, ctx);
+    } catch (err) {
+      caught = err;
+    }
+    assert(caught instanceof Error, "expected reclaim to throw");
+    assertStringIncludes((caught as Error).message, "UNKNOWN");
+    // no issue resources may be reported as reclaimed
+    assertEquals(ctx.written.size, 0);
+    // the mutation happened exactly once; the model must not retry it
+    const mutations = (await Deno.readTextFile(stateFile)).trim().split("\n");
+    assertEquals(mutations.length, 1);
+  } finally {
+    await Deno.remove(dir, { recursive: true });
+  }
+});
+
+Deno.test("@maphew/bd sensitive resource fields carry vault metadata", () => {
+  // The runtime vaults values of fields marked `sensitive` and persists only a
+  // vault reference. bd config values and the doctor report can carry
+  // credential material (revealed config values, arbitrary doctor output), so
+  // the fields must be marked or plaintext persists inline for the resource
+  // lifetime.
+  const cfg = model.resources.bdConfig.schema;
+  const value = cfg.shape.entries.element.shape.value;
+  assertEquals(value.meta()?.sensitive, true);
+  const raw = model.resources.doctorReport.schema.shape.raw;
+  assertEquals(raw.meta()?.sensitive, true);
+});
+
+Deno.test("@maphew/bd note and comment keep flag-shaped text literal", async () => {
+  const dir = await makeProject();
+  try {
+    const ctx = makeCtx(dir);
+    ctx.globalArgs.actor = "alice";
+    await runMethod("create", { title: "flag text", type: "task" }, ctx);
+    const id = [...ctx.written.values()].at(-1)!.id as string;
+
+    const canaryFile = `${dir}/canary.txt`;
+    const canary = "CANARY-SHOULD-NOT-BE-READ";
+    await Deno.writeTextFile(canaryFile, canary);
+    const literals = ["- item", "--help", `--file=${canaryFile}`];
+    for (const text of literals) {
+      await runMethod("note", { id, text }, ctx);
+    }
+    const noteFile = `${dir}/note.txt`;
+    await Deno.writeTextFile(noteFile, "note from file\n");
+    await runMethod("note", { id, file: noteFile }, ctx);
+
+    ctx.written.clear();
+    await runMethod("show", { id }, ctx);
+    const shown = [...ctx.written.values()][0];
+    const notes = String(shown.notes ?? "");
+    for (const text of literals) {
+      assertStringIncludes(notes, text);
+    }
+    assertStringIncludes(notes, "note from file");
+    assert(
+      !notes.includes(canary),
+      "note must not read a file named in flag-shaped text",
+    );
+
+    const commentLiterals = ["--help", `--file=${canaryFile}`];
+    for (const text of commentLiterals) {
+      await runMethod("comment", { id, text }, ctx);
+    }
+    const commentFile = `${dir}/comment.txt`;
+    await Deno.writeTextFile(commentFile, "comment from file\n");
+    await runMethod("comment", { id, file: commentFile }, ctx);
+
+    const commentsOut = await new Deno.Command("bd", {
+      args: ["comments", id, "--json"],
+      cwd: dir,
+      stdout: "piped",
+      stderr: "piped",
+    }).output();
+    assert(commentsOut.success, new TextDecoder().decode(commentsOut.stderr));
+    const comments = JSON.parse(
+      new TextDecoder().decode(commentsOut.stdout),
+    ) as Array<{ author?: string; text?: string }>;
+    const bodies = comments.map((c) => String(c.text ?? ""));
+    for (const text of commentLiterals) {
+      assert(
+        bodies.includes(text),
+        `missing literal comment ${JSON.stringify(text)}: ${
+          JSON.stringify(comments)
+        }`,
+      );
+    }
+    assert(
+      bodies.some((b) => b.trim() === "comment from file"),
+      "file mode comment must still work",
+    );
+    assert(
+      !bodies.some((b) => b.includes(canary)),
+      "comment must not read canary file",
+    );
+    assert(
+      comments.every((c) => c.author === "alice"),
+      `actor not applied: ${JSON.stringify(comments)}`,
+    );
+    assertEquals(comments.length, 3);
   } finally {
     await Deno.remove(dir, { recursive: true });
   }
